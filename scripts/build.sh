@@ -214,11 +214,13 @@ done
 # "Developer ID Application: …" identity for a distributable build with the
 # hardened runtime, timestamps and the CEF entitlements. scripts/release.sh
 # then notarizes the result.
+# Fork: CRA_SELF_SIGN_IDENTITY signs the ad-hoc build with a self-signed certificate instead, so macOS
+# (Keychain items, privacy permissions) knows each update as the same app. Nothing else changes.
 IDENTITY="${CRA_SIGN_IDENTITY:--}"
 sign() {  # sign <path> [entitlements]
   local target="$1" ent="${2:-}"
   if [ "$IDENTITY" = "-" ]; then
-    codesign --force --sign - "$target"
+    codesign --force --sign "${CRA_SELF_SIGN_IDENTITY:--}" "$target"
   else
     local args=(--force --sign "$IDENTITY" --options runtime --timestamp)
     [ -n "$ent" ] && args+=(--entitlements "$ent")
