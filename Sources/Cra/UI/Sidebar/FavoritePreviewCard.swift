@@ -279,6 +279,9 @@ final class FavoritePreviewCard {
         CraLog.note("preview card colors: \(p.colors.readout)")
     }
 
+    /// cra://debug?previewFill (#992): the shown card's background colour, or "none".
+    func debugFill(out: String? = nil) -> String { panel?.debugFill(out: out) ?? "none" }
+
     private func refreshPanel() {
         guard let panel, let view = content() else { return }
         panel.replace(view)
@@ -544,6 +547,22 @@ private final class PreviewPanel: NSPanel {
 
     /// The card on screen (the window is larger, for the shadow).
     var cardFrame: NSRect { frame.insetBy(dx: Self.margin, dy: Self.margin) }
+
+    /// cra://debug?previewFill (#992): the card's colour as drawn, as #RRGGBB, 5 pt below its top three quarters of
+    /// the way across, where every card shows only its background.
+    var debugFill: String { debugFill(out: nil) }
+
+    /// `out`: also saves the card as drawn there, as a PNG.
+    func debugFill(out: String?) -> String {
+        host.layoutSubtreeIfNeeded()
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return "none" }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        if let out { try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out)) }
+        let scale = CGFloat(rep.pixelsWide) / max(host.bounds.width, 1)
+        guard let c = rep.colorAt(x: Int(host.bounds.width * 0.75 * scale), y: Int(5 * scale))?.usingColorSpace(.sRGB) else { return "none" }
+        return String(format: "#%02X%02X%02X", Int((c.redComponent * 255).rounded()), Int((c.greenComponent * 255).rounded()),
+                      Int((c.blueComponent * 255).rounded()))
+    }
 
     private func fit() {
         let size = host.fittingSize
@@ -1019,7 +1038,7 @@ private struct EventBlock: View {
     @Environment(\.cardTones) private var tones
 
     var body: some View {
-        let past = event.end <= now
+        let past = event.end.isAtOrBefore(now)
         HStack(alignment: compact ? .center : .top, spacing: 4) {
             if compact {
                 (Text(event.title).font(.system(size: 11, weight: .semibold))

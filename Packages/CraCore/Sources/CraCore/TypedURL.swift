@@ -4,10 +4,16 @@ import Foundation
 /// and the scheme it gets when it has none. Text without a scheme follows Chrome's omnibox
 /// (AutocompleteInput::Parse), see `Parts.kind`.
 public enum TypedURL {
+    /// Chrome's url_fixer treats absolute and home paths as file addresses (#900).
+    private static func isFilePath(_ t: String) -> Bool {
+        t.hasPrefix("/") || t == "~" || t.hasPrefix("~/")
+    }
+
     /// `typedHosts`: hosts whose address was entered in the bar before, with the scheme they were on.
     /// Text Chrome can't call (a word, "go/standup") opens on one of them, and is searched otherwise.
-    public static func looksLikeURL(_ s: String, typedHosts: [String: String] = [:]) -> Bool {
+    public static func looksLikeURL(_ s: String, filePaths: Bool = true, typedHosts: [String: String] = [:]) -> Bool {
         let t = s.trimmingCharacters(in: .whitespaces)
+        if filePaths && isFilePath(t) { return true }
         if t.isEmpty || t.contains(" ") { return false }
         if t.range(of: #"^[a-zA-Z][a-zA-Z0-9+.\-]*://"#, options: .regularExpression) != nil { return true }
         if t.hasPrefix("localhost") || t.hasPrefix("about:") || t.hasPrefix("view-source:") || t.hasPrefix("data:") || t.hasPrefix("file:") { return true }
@@ -22,8 +28,13 @@ public enum TypedURL {
     /// The address for typed text. Without a scheme: https, as Chrome upgrades a typed address, but
     /// http for what Chrome never upgrades (an IP address, a host with no known TLD such as an
     /// intranet "go" or "nas.local", an address with a port), and a typed host's own scheme.
-    public static func fromInput(_ s: String, typedHosts: [String: String] = [:]) -> String {
-        let t = s.trimmingCharacters(in: .whitespaces)
+    public static func fromInput(_ s: String, typedHosts: [String: String] = [:], home: String = NSHomeDirectory()) -> String {
+        // cra://settings is Chromium's chrome://settings, as Arc's arc:// is (#944).
+        let t = ChromePageAddress.typed(s.trimmingCharacters(in: .whitespaces))
+        if isFilePath(t) {
+            let path = t.hasPrefix("~") ? home + t.dropFirst() : t
+            return URL(fileURLWithPath: path, isDirectory: path.hasSuffix("/")).absoluteString
+        }
         if t.range(of: #"^[a-zA-Z][a-zA-Z0-9+.\-]*://"#, options: .regularExpression) != nil { return t }
         // Before the bare-scheme check: "localhost:3000" is a host and port, not a "localhost:" URL.
         if t.hasPrefix("localhost") { return "http://" + t }

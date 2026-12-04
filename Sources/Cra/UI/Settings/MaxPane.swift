@@ -12,7 +12,7 @@ struct MaxPane: View {
         let cloud = ChatGPTMax.shared
         let available = service.modelAvailable
         let features = [store.settings.tidyTabs, store.settings.tidyTabTitles, store.settings.tidyDownloads, store.settings.fiveSecondPreviews, store.settings.askOnPage, store.settings.instantLinks, store.settings.chatGPTInCommandBar]
-        ScrollView(.vertical) {
+        SettingsScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 MaxBanner()
                 VStack(alignment: .leading, spacing: 0) {

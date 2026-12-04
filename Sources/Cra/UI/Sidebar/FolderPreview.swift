@@ -46,12 +46,17 @@ final class FolderPreviewController {
               NSEvent.pressedMouseButtons == 0 else { return }
         let work = DispatchWorkItem { [weak self, weak row, weak list] in
             MainActor.assumeIsolated {
-                guard let self, let row, let list, row.isHovered, row.model?.id == id else { return }
+                guard let self, let row, let list, row.isHovered, row.model?.id == id,
+                      !list.store.isExpanded(id) else { return }
                 self.open(id, row: row, list: list)
             }
         }
         showWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + FolderPreviewMetrics.openDelay, execute: work)
+    }
+
+    func folderDidExpand(_ id: UUID) {
+        if folderID == id { close(keepingNext: true) }
     }
 
     private var panelHovered: Bool {
@@ -565,6 +570,18 @@ final class FolderPreviewView: NSView, NSTextFieldDelegate {
     }
 
     // MARK: Scenarios
+
+    /// The fill and search text actually assigned to the open card.
+    func debugLogTones(_ label: String) {
+        func tone(_ color: NSColor?) -> String {
+            guard let rgb = color?.usingColorSpace(.sRGB) else { return "none" }
+            return rgb.brightnessComponent > 0.5 ? "light" : "dark"
+        }
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let fill = shade.layer?.backgroundColor.flatMap { NSColor(cgColor: $0) }
+            CraLog.note("folder preview tones \(label): fill=\(tone(fill)) text=\(tone(field.textColor))")
+        }
+    }
 
     /// cra://debug?folderPreviewPointer=<n>: the pointer comes to rest on the middle of the nth row.
     func debugPointer(onRow n: Int) {

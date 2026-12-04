@@ -7,13 +7,17 @@ struct SpaceStyleEditor: View {
     let editorID: UUID
     let privateTheme: () -> SpaceTheme
     var onSharedChange: () -> Void = {}
+    /// ThemePadView's: the card see-through over the panel's blur (#942), and told when it turns light.
+    var blursBehind = false
+    var onLightCard: (Bool) -> Void = { _ in }
     let onPrivateChange: (SpaceTheme) -> Void
 
     var body: some View {
         @Bindable var store = store
         let shared = store.usesUniformTheme(for: spaceID)
         ThemePadView(theme: shared ? store.uniformTheme : privateTheme(),
-                           uniformColors: store.isStandalone(space: spaceID) ? nil : $store.settings.uniformSpaceColors) { theme in
+                     uniformColors: store.isStandalone(space: spaceID) ? nil : $store.settings.uniformSpaceColors,
+                     blursBehind: blursBehind, onLightCard: onLightCard) { theme in
             if shared {
                 store.previewUniformTheme(theme, editor: editorID)
                 onSharedChange()
@@ -26,7 +30,7 @@ struct SpaceStyleEditor: View {
 }
 
 /// Arc 1.171's theme editor (SpaceStyleEditor), which Edit Theme Color… opens beside the
-/// sidebar and the Edit Space sheet shows inline. Measured from 2x captures of an offline Arc
+/// sidebar and the New Space sheet shows inline. Measured from 2x captures of an offline Arc
 /// (1 Nov): a 355 × 503 pt card, the window behind it darkened by ~58%; a 340 pt dotted colour pad
 /// with Auto / Light / Dark on top and − / + (none to three colours; none is Arc's colourless
 /// theme, SpaceThemeVariants.colourless) at the bottom; nine swatches
@@ -41,9 +45,18 @@ private struct ThemePadView: View {
     @State private var theme: SpaceTheme
     @State private var pad: PadState
     let onChange: (SpaceTheme) -> Void
+    /// In its own panel over the window the card is see-through, over a blur of the page behind it that the panel
+    /// puts under it (ThemeEditorCard, #942); inline in the New Space sheet or beside Create a Space it is the theme
+    /// alone.
+    let blursBehind: Bool
+    /// Told whether the card is light, as it opens and as the sun and moon change it, for the blur under it.
+    var onLightCard: (Bool) -> Void = { _ in }
 
-    init(theme: SpaceTheme, uniformColors: Binding<Bool>?, onChange: @escaping (SpaceTheme) -> Void) {
+    init(theme: SpaceTheme, uniformColors: Binding<Bool>?, blursBehind: Bool = false, onLightCard: @escaping (Bool) -> Void = { _ in },
+         onChange: @escaping (SpaceTheme) -> Void) {
         self.uniformColors = uniformColors
+        self.blursBehind = blursBehind
+        self.onLightCard = onLightCard
         _theme = State(initialValue: theme)
         let initialPad = PadState(theme: theme)
         _pad = State(initialValue: initialPad)
@@ -117,12 +130,16 @@ private struct ThemePadView: View {
         // near-white tint of it on Light, where Arc's controls turn black at the same opacities (offline
         // Arc 1.172, 17 Nov 2026: navy card 237/241/246, red 253/237/238; #455). Auto follows macOS.
         .background(
+            // Over the panel's blur, at the opacity that leaves as much of the page showing as Arc's (#942).
             ZStack {
                 SpaceBackground(palette: theme.palette)
                 lightCard ? Color.white.opacity(0.92) : Color.black.opacity(0.58)
             }
+            .opacity(blursBehind ? ThemeEditorCard.tint : 1)
             .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         )
+        .onAppear { onLightCard(lightCard) }
+        .onChange(of: lightCard) { _, light in onLightCard(light) }
         .environment(\.colorScheme, lightCard ? .light : .dark)
         .environment(\.editorInk, lightCard ? .black : .white)
         // Opening the editor leaves the theme as it is; the first change rebuilds it from the pad.

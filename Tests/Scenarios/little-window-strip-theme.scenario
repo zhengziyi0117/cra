@@ -13,6 +13,6 @@ expect-log little shown work: windows=1 space=Work .* gradient=(#242438-#312339 
 
 # Picked Home, a yellow space: the same strip, and "Home" in its yellow.
 cra://debug?littleCommit=home
-expect-log little commit home: Switch to Home
+expect-log little commit home: Focus on Home
 cra://debug?littleShown=home
 expect-log little shown home: windows=1 space=Home .* gradient=(#242438-#312339 name=#FDF3D0|#F2F2F6-#ECEAF0 name=#6D5E27) padlock=
