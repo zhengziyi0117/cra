@@ -14,37 +14,6 @@ struct GeneralPane: View {
         @Bindable var store = store
         @Bindable var updater = SoftwareUpdater.shared
         SettingsCardPane {
-            SettingsHeader("Space colors")
-            SettingsFeatureCard {
-                SettingsToggleRow("Use the same color for all Spaces",
-                                  detail: "When on, Edit Theme changes every Space together. Turn this off to edit each Space separately.",
-                                  isOn: $store.settings.uniformSpaceColors)
-                if store.settings.uniformSpaceColors {
-                    SettingsCardDivider()
-                    SettingsPlainRow("Palette", detail: "Arc Default follows your Mac’s light or dark appearance.") {
-                        HStack {
-                            Picker("Palette", selection: $store.settings.useCustomSpaceColor) {
-                                Text("Arc Default").tag(false)
-                                Text("Custom Color").tag(true)
-                            }
-                            .labelsHidden().fixedSize()
-                            if store.settings.useCustomSpaceColor {
-                                ColorPicker("Custom space color", selection: Binding(
-                                    get: { Color(hex: store.settings.customSpaceColor) },
-                                    set: { color in
-                                        var updated = store.settings
-                                        updated.customSpaceColor = color.hexString
-                                        updated.customSpaceTheme = nil
-                                        store.settings = updated
-                                    }
-                                ), supportsOpacity: false)
-                                .labelsHidden()
-                            }
-                        }
-                    }
-                }
-            }
-            .padding(.bottom, 12)
             SettingsCard {
                 SettingsCardRow {
                     Text("Automatically update Cra").font(.system(size: 13))

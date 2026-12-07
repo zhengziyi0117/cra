@@ -120,7 +120,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
     var isStandalone: Bool { isIncognito || isBlank }
     var focusedSpaceID: UUID { store.focusedSpaceID(window: windowID) }
     var focusedSpace: Space { store.focusedSpace(window: windowID) }
-    var focusedTheme: SpaceTheme { store.focusedTheme(window: windowID) }
     var selectedTabID: UUID? { store.selectedTabID(window: windowID) }
     /// A sidebar tab or a link dragged over the panes (#419).
     private(set) lazy var splitDrop = PageSplitDrop(owner: self)
@@ -174,7 +173,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         let store = app.store
         SidebarGlassSetting.shared.isOn = store.settings.translucentSidebar
         SidebarDensitySetting.current = store.settings.tabSize
-        let palette = focusedTheme.palette
+        let palette = focusedSpace.theme.palette
         let statusBubble = StatusBubbleView(overlay: overlay)
         self.statusBubble = statusBubble
         shell = ShellView(frame: window.contentView!.bounds,
@@ -680,7 +679,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
             _ = TidyTabsService.shared.modelAvailable
             _ = store.spaces
             _ = SystemAppearance.shared.isDark
-            _ = store.focusedTheme(window: windowID)
             _ = TidyTabsService.shared.modelAvailable
         } onChange: { [weak self] in
             Task { @MainActor in
@@ -703,8 +701,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
             SpaceDockView.densityChanged()
             NowPlayingIslandCardView.densityChanged()
         }
-        let theme = store.displayTheme(for: space)
-        let palette = theme.palette
+        let palette = space.theme.palette
         // Its extensions belong to the space's profile.
         if siteControlCenter.isShown, siteControlCenterSpaceID != space.id { siteControlCenter.close() }
         // A space change under an open ⌘T bar lists that space's tabs, as Arc's bar does (#721).
@@ -714,27 +711,24 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         // every view, so all of these follow the theme only when it changes. What the root
         // views show beyond the palette they observe themselves.
         // The material too: View ▸ Appearance picks it for every space without changing the theme (#700).
-        if shownTheme != theme.shown || shownGlass != palette.glass || shownLightMaterial != palette.lightMaterial
+        if shownTheme != space.theme.shown || shownGlass != palette.glass || shownLightMaterial != palette.lightMaterial
             || shownMacOSDark != palette.macOSDark {
-            shownTheme = theme.shown
-            toast.updateColors(SpaceChromeColors(palette))
+            shownTheme = space.theme.shown
             shownGlass = palette.glass
             shownLightMaterial = palette.lightMaterial
             shownMacOSDark = palette.macOSDark
             // A swipe in the floating sidebar changes space under it (issue #12).
             floatingSidebar?.refreshBackdrop()
             shell.isDarkTheme = palette.isDark
-            shell.cardGround = (theme.appearance, CardVeil.lightness(of: theme.shown.colors))
+            shell.cardGround = (space.theme.appearance, CardVeil.lightness(of: space.theme.shown.colors))
             // The space's light or dark goes to the window's content (sidebar, toolbar, pages'
             // frame), not to the window: AppKit hands a window's appearance to every menu, sheet,
             // alert and popover it presents, and those follow macOS as Arc's do, whatever the
             // space colour (#171).
             shell.appearance = NSAppearance(named: palette.isDark ? .darkAqua : .aqua)
-            // Chromium can host the link hint in a separate panel outside the shell.
-            statusBubble?.appearance = shell.appearance
             // The command bar follows macOS (#187); only its selected row and info badge take the
             // space's palette, also when the space changes under an open bar.
-            commandBar.theme = theme.shown
+            commandBar.theme = space.theme.shown
             // Vibrant themes see through to the desktop like Arc; others are opaque.
             shell.vibrancy.isHidden = !palette.vibrant
             shell.vibrancyLift.isHidden = !palette.vibrant
@@ -749,7 +743,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         let shadow = WindowShadow.casts(seeThrough: palette.vibrant, powerSaving: store.settings.powerSavingMode)
         if let w = window, w.hasShadow != shadow { w.hasShadow = shadow }
 
-        let ring = NSColor(theme.shadedDark)
+        let ring = NSColor(space.theme.shadedDark)
         if shell.focusRingColor != ring { shell.focusRingColor = ring }
         browsers.pruneMissingTabs()
         let selected = selectedTabID
@@ -1237,7 +1231,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
                        CraLog.note("page \(self?.slowResponseLogHost(id) ?? "") stopped from the notice")
                        self?.browsers.runtime(for: id)?.browser.stopLoading()
                    },
-                   page: page, in: window, theme: focusedTheme,
+                   page: page, in: window, theme: focusedSpace.theme,
                    onClose: { [weak self] in
                        // ✕: the page goes on waiting, without the notice.
                        self?.slowResponses[id]?.close()
@@ -1307,7 +1301,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         slowResponseToastTab = nil
         toast.show(ProtectedVideoPrompt.text, action: prompt.choices.first.map(answer),
                    second: prompt.choices.count > 1 ? answer(prompt.choices[1]) : nil,
-                   page: shell.webContainer.convert(shell.webContainer.bounds, to: nil), in: window, theme: focusedTheme,
+                   page: shell.webContainer.convert(shell.webContainer.bounds, to: nil), in: window, theme: focusedSpace.theme,
                    onClose: { [weak self] in self?.answerProtectedVideo(wanted.tab, nil) })
         protectedVideoPromptUp = true
         CraLog.note("protected video prompt shown: \(toast.debugButtons)")
@@ -1546,7 +1540,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         previews.linkHoverChanged(.init(
             context: .init(request: request, page: page, windowID: windowID, tabID: tabID,
                            runtimeID: ObjectIdentifier(rt), navigationRevision: revision), window: window,
-            theme: store.displayTheme(for: store.spaces[space] ?? self.focusedSpace),
+            theme: store.spaces[space]?.theme ?? self.focusedSpace.theme,
             shiftHeld: NSEvent.modifierFlags.contains(.shift),
             favicon: app.favicons.image(for: url.absoluteString)
                 ?? FaviconKey.key(for: url.absoluteString).flatMap { app.favicons.image(forKey: FaviconKey.siteKey(of: $0)) },
@@ -1916,11 +1910,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         // slid out at the edge: that one is the sidebar, whose rows stay in reach of a Peek (#242, #295).
         // The command bar ⌘T opened from a Peek stays above the Peek (#379).
         let bar: [NSWindow] = commandBar.isOpen && commandPanel.parent === window ? [commandPanel] : []
-        var wanted: [NSWindow] = panels.compactMap { $0 }
-        wanted += peeks.flatMap(\.peekWindows)
-        wanted += floatingSidebar?.attachedPanels ?? []
-        wanted += AgentGlow.panels(over: window) + AgentCursor.panels(over: window) + AgentPill.panels(over: window)
-        wanted += ChromiumDialogs.dialogs(over: window) + PermissionPopover.panels(over: window) + bar
+        let wanted = panels.compactMap { $0 } + peeks.flatMap(\.peekWindows) + (floatingSidebar?.attachedPanels ?? [])
+            + AgentGlow.panels(over: window) + AgentCursor.panels(over: window) + AgentPill.panels(over: window) + ChromiumDialogs.dialogs(over: window) + PermissionPopover.panels(over: window) + bar
         // Already the last children, in order, and showing: re-adding each one rebuilt the
         // window's ordering group, a window server round trip, on every tab switch.
         let children = window.childWindows ?? []
@@ -3330,7 +3321,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
     /// Back and Forward's history menu is Arc's ArcMenu, the + menu's, coloured from the space for the Mac's
     /// appearance (#416, #822).
     func backForwardMenuColors() -> SidebarCreationMenuColors {
-        SidebarCreationMenuColors(ArcMenuTones(theme: focusedTheme.shown, dark: SystemAppearance.shared.isDark))
+        SidebarCreationMenuColors(ArcMenuTones(theme: store.focusedSpace(window: windowID).theme.shown, dark: SystemAppearance.shared.isDark))
     }
 
     /// cra://debug?arcMenus=<label> (#822): the fill and title colour the capture menu, Back's history menu and the
@@ -3888,7 +3879,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
     private func installFloatingSidebar() {
         guard let window, floatingSidebar == nil else { return }
         let f = FloatingSidebarController(shell: shell, window: window, palette: { [weak self] in
-            self?.focusedTheme.palette ?? SpaceTheme.arcDefault.palette
+            self?.focusedSpace.theme.palette ?? SpaceTheme.presets[0].palette
         })
         // Also over a page in full screen, where the sidebar is out of sight (#315).
         f.sidebarHidden = { [weak self] in
@@ -4682,7 +4673,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         commandBar.close()
         let origin = focusedSpaceID
         // Arc starts the page on the profile of the space it was opened from.
-        let draft = SpaceCreationDraft(theme: .arcDefault,
+        let draft = SpaceCreationDraft(theme: SpaceColorPresets.newSpaceTheme(),
                                        profile: SpaceProfiles.forNewSpace(from: store.focusedSpace, profiles: store.profiles))
         creationOrigin = origin
         creationDone = created
@@ -4748,9 +4739,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         guard let window, let draft = sidebarUI.spaceCreation, let origin = creationOrigin else { return }
         closeCreationPanels()
         let store = self.store
-        let editor = SpaceStyleEditor(spaceID: origin, editorID: windowID,
-                                      privateTheme: { [weak self] in self?.sidebarUI.spaceCreation?.theme ?? draft.theme },
-                                      onSharedChange: { [weak self] in self?.sidebarUI.spaceCreation?.themeChosen = true }) { [weak self] theme in
+        let editor = SpaceStyleEditor(theme: draft.theme) { [weak self] theme in
             guard let self, self.sidebarUI.spaceCreation != nil else { return }
             self.sidebarUI.spaceCreation?.theme = theme
             self.sidebarUI.spaceCreation?.themeChosen = true
@@ -4760,7 +4749,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         // Arc's panel stands against the sidebar's edge with the row about half way down it.
         let y = min(max(row.midY - size.height / 2, window.frame.minY), window.frame.maxY - size.height)
         let panel = StyleEditorPanel(contentRect: NSRect(x: row.maxX.rounded() + 2, y: y.rounded(), width: size.width, height: size.height)) {}
-        let host = NSHostingView(rootView: editor.environment(store).shadow(color: .black.opacity(0.3), radius: 10, y: 4)
+        let host = NSHostingView(rootView: editor.shadow(color: .black.opacity(0.3), radius: 10, y: 4)
             .padding(.top, 12).padding(.horizontal, 13.5).padding(.bottom, 19))
         host.sizingOptions = []
         panel.contentView = host
@@ -4778,7 +4767,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
     func cancelSpaceCreation() {
         guard sidebarUI.spaceCreation != nil else { return }
         closeCreationPanels()
-        store.endUniformThemePreview(editor: windowID, keep: false)
         if let origin = creationOrigin { store.endThemePreview(forSpace: origin, keep: false) }
         creationOrigin = nil
         creationDone = nil
@@ -4800,7 +4788,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
     private func finishSpaceCreation() {
         guard let draft = sidebarUI.spaceCreation, let origin = creationOrigin else { return }
         let done = creationDone
-        store.endUniformThemePreview(editor: windowID, keep: true)
         store.endThemePreview(forSpace: origin, keep: false)
         creationOrigin = nil
         creationDone = nil
@@ -4828,13 +4815,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         case "theme":
             if let origin = creationOrigin, sidebarUI.spaceCreation != nil {
                 let theme = SpaceColorPresets.newSpaceTheme(index: Int(parts.count > 1 ? parts[1] : "") ?? 0)
+                sidebarUI.spaceCreation?.theme = theme
                 sidebarUI.spaceCreation?.themeChosen = true
-                if store.usesUniformTheme(for: origin) {
-                    store.previewUniformTheme(theme, editor: windowID)
-                } else {
-                    sidebarUI.spaceCreation?.theme = theme
-                    store.previewTheme(theme, forSpace: origin)
-                }
+                store.previewTheme(theme, forSpace: origin)
             }
         case "profile":
             let n = Int(parts.count > 1 ? parts[1] : "") ?? -1
@@ -5141,7 +5124,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
 
     /// `cra://debug?switcher` (`=all`: ⌃⌥Tab's, #467).
     func debugTabSwitcher(allSpaces: Bool = false, held: NSEvent.ModifierFlags = []) {
-        let theme = focusedTheme
+        let theme = focusedSpace.theme
         let dark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         tabSwitcher.isDark = dark
         tabSwitcher.highlight = theme.switcherHighlight(dark: dark)
@@ -5710,7 +5693,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         zapBrowser = b
         zapCard = card
         b.executeJavaScript(BoostZap.script)
-        let colors = ZapShelfColors.current(theme: focusedTheme, toolbarHex: card.toolbarColor)
+        let colors = ZapShelfColors.current(theme: focusedSpace.theme, toolbarHex: card.toolbarColor)
         card.bottomBar = ZapShelfHostingView(rootView: ZapShelfView(model: model, colors: colors))
         CraLog.note("zap on: shelf under the page")
         let t = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.pollZap() } }
@@ -5858,7 +5841,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
     /// ⌃Tab / ⌃⇧Tab: Arc's switcher over the space's recent tabs. ⌃⌥Tab (`allSpaces`, #467, not
     /// in Arc): the same cards over every space's, each naming its space.
     func cycleRecentTabs(_ delta: Int, event: NSEvent?, allSpaces: Bool = false) {
-        let theme = focusedTheme
+        let theme = focusedSpace.theme
         let dark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         if !tabSwitcher.isOpen {
             tabSwitcher.isDark = dark
@@ -5948,7 +5931,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
             CommandBarDeveloperInput(glyphCenterX: $0.glyphCenterX - $0.bar.minX, textX: $0.textX - $0.bar.minX, glyph: $0.glyph,
                                      glyphTint: $0.tint, topRadius: $0.cardRadius)
         } : nil
-        commandBar.theme = focusedTheme.shown
+        commandBar.theme = focusedSpace.theme.shown
         commandBar.focusedSpaceID = focusedSpaceID
         commandBar.open(mode: effectiveMode, prefill: prefill)
         // Arc draws the New Tab row as the active one while the bar makes a new tab; the
@@ -6317,7 +6300,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
             self.protectedVideoPromptUp = false
             self.toast.show("\(service) plays with Safari's engine",
                             action: ShinyToast.Action(title: "Why?") { [weak self] in self?.showSiteControlsFromTheirButton() },
-                            page: page, in: window, theme: self.focusedTheme, onClose: told)
+                            page: page, in: window, theme: self.focusedSpace.theme, onClose: told)
         }
     }
 
@@ -6331,7 +6314,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         let page = shell.webContainer.convert(shell.webContainer.bounds, to: nil)
         slowResponseToastTab = nil
         protectedVideoPromptUp = false
-        toast.show(text, keyCap: keyCap, action: action, page: page, in: window, theme: focusedTheme, onTap: onTap)
+        toast.show(text, keyCap: keyCap, action: action, page: page, in: window, theme: focusedSpace.theme, onTap: onTap)
     }
 
     /// An MCP agent's pill at the bottom of the page (AgentPill): its face, what it does, Take Over (⌘.).
@@ -6461,7 +6444,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         let page = shell.webContainer.convert(shell.webContainer.bounds, to: nil)
         protectedVideoPromptUp = false
         toast.show(notice.title, action: ShinyToast.Action(title: notice.button) { SoftwareUpdater.shared.act(on: notice) },
-                   page: page, in: window, theme: focusedTheme, onClose: {})
+                   page: page, in: window, theme: focusedSpace.theme, onClose: {})
     }
 
     /// A Peek's page loads in the tab the Peek came from (⌘-click on Expand, GitHub #380): the tab
@@ -6627,7 +6610,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         }
         shell.findHost.isHidden = enabled
         askOnPage.view.isHidden = !enabled
-        let theme = focusedTheme.shown
+        let theme = focusedSpace.theme.shown
         // Not theme.isDark: the card follows macOS, so it makes a question for each appearance (#408).
         askOnPage.setTone(themeHex: theme.accent ?? theme.colors.first ?? "#DDDDDD")
         if enabled { browsers.refreshAskOnPageDocument() }
@@ -6680,10 +6663,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         let profilePath = store.profilePath(profile: initialProfile)
         let defaultEngine = SearchEngines.shared.defaultEngine(profilePath: profilePath, legacy: store.settings.searchEngine)
         let engines = ChromiumSearchEngine.spaceChoices(among: SearchEngines.shared.keywords(profilePath: profilePath))
-        let editorID = UUID()
-        let view = SpaceEditorView(editorID: editorID, profiles: store.profiles, defaultProfileName: store.profileName(nil), initialProfile: initialProfile, searchEngines: engines,
+        let view = SpaceEditorView(profiles: store.profiles, defaultProfileName: store.profileName(nil), initialProfile: initialProfile, searchEngines: engines,
                                    defaultEngineName: defaultEngine.name, onSave: { [weak panel] title, icon, theme, profile, newName, searchEngine in
-            store.endUniformThemePreview(editor: editorID, keep: true)
             let id = store.createSpace(title: title, emoji: icon.emoji, symbol: icon.symbol, iconImage: icon.image, theme: theme).id
             switch profile {
             case .existing(let p): store.setProfile(p, forSpace: id)
@@ -6693,15 +6674,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
             if let panel { window.endSheet(panel) }
             created?(id)
         }, onCancel: { [weak panel] in if let panel { window.endSheet(panel) } })
-        panel.contentView = NSHostingView(rootView: view.environment(store))
+        panel.contentView = NSHostingView(rootView: view)
         spaceEditor = panel
         CraLog.note("space editor opens: a new space")
-        window.beginSheet(panel) { [weak self] _ in
-            // Closed without Create Space (Cancel, Escape, cra://dismiss): the shared theme comes back.
-            // Create Space already wrote it, so this does nothing then.
-            store.endUniformThemePreview(editor: editorID, keep: false)
-            self?.spaceEditor = nil
-        }
+        window.beginSheet(panel) { [weak self] _ in self?.spaceEditor = nil }
     }
 
     /// Dia-style import window (UI/Onboarding): browser, spaces, extensions, progress.

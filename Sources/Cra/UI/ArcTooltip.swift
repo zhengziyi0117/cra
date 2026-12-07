@@ -31,8 +31,10 @@ final class ArcTooltipController {
     /// next one waits for the pointer to rest the full delay.
     var paused = false { didSet { if paused { dismiss() } } }
 
-    /// Includes child panels and Little Windows, each with its own target space.
-    var theme: (NSWindow) -> SpaceTheme? = { _ in nil }
+    /// The tones of the space a window is in (AppDelegate). Arc paints every tip in a browser
+    /// window from that space's palette, whichever control or space icon it belongs to; windows
+    /// without a space (Little Windows) get nil and Little Arc's navy.
+    var tones: (NSWindow) -> TooltipTones? = { _ in nil }
 
     private init() {
         clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] e in
@@ -130,13 +132,13 @@ final class ArcTooltipController {
 
     /// Testing: whether a tip is on screen.
     var debugShown: Bool { panel != nil }
-    /// The tones of the tip on screen, for scenarios: light or dark by its fill, little for a tip without a space (#1100).
+    /// The tones of the tip on screen, for scenarios: light or dark by its fill, little for Little Arc's (#1100).
     var debugTones: String {
         guard panel != nil else { return "none" }
-        guard let f = shownFill?.usingColorSpace(.sRGB) else { return "little" }
-        return 0.2126 * f.redComponent + 0.7152 * f.greenComponent + 0.0722 * f.blueComponent > 0.5 ? "light" : "dark"
+        guard let t = shownTones else { return "little" }
+        return 0.2126 * t.fill.r + 0.7152 * t.fill.g + 0.0722 * t.fill.b > 0.5 ? "light" : "dark"
     }
-    private var shownFill: NSColor?
+    private var shownTones: TooltipTones?
     /// Testing: the shown tip's pointed corner (#944), "none" for a tip with every corner round.
     var debugPointing: String { (panel?.contentView as? ArcTooltipLabel)?.pointing.map { "\($0)" } ?? "none" }
     /// Testing: whether the pointed outline covers the shown tip (ArcTooltipLabel.debugOutline).
@@ -188,9 +190,9 @@ final class ArcTooltipController {
         guard !Self.blockedBySheet(window) else { return }
         let p = LittleTooltipPanel()
         let option = NSEvent.modifierFlags.contains(.option) ? view.optionText : nil
-        let spaceColors = theme(window).map { ArcTooltipLabel.Colors(SpaceChromeColors($0.palette)) }
-        shownFill = spaceColors?.fill
-        let colors = spaceColors ?? .system
+        let spaceTones = tones(window)
+        shownTones = spaceTones
+        let colors = spaceTones.map(ArcTooltipLabel.Colors.init) ?? .little
         let label = ArcTooltipLabel(text: option ?? view.text, keys: option == nil ? view.keys : [],
                                     subtitle: option == nil ? view.subtitle : nil, badge: option == nil ? view.badge : nil,
                                     colors: colors)
@@ -449,15 +451,15 @@ final class ArcTooltipLabel: NSView {
             (self.fill, self.title, self.cap, self.capGlyph, self.capEdge) = (fill, title, cap, capGlyph, capEdge)
         }
 
-        init(_ colors: SpaceChromeColors) {
-            self.init(fill: colors.surface, title: colors.text, cap: colors.pill, capGlyph: colors.text, capEdge: colors.outline)
+        init(_ t: TooltipTones) {
+            self.init(fill: NSColor(t.fill), title: NSColor(t.title), cap: NSColor(t.badge), capGlyph: NSColor(t.ink),
+                      capEdge: NSColor(t.badge.mixed(with: t.ink, 0.5)))
         }
 
-        /// Tips shown outside a browser window follow macOS.
-        static var system: Colors {
-            Colors(fill: .windowBackgroundColor, title: .labelColor, cap: .controlBackgroundColor,
-                   capGlyph: .labelColor, capEdge: .separatorColor)
-        }
+        /// Little Arc's tip, whatever space is focused.
+        static let little = Colors(fill: NSColor(LittlePalette.tooltip), title: NSColor(LittlePalette.tooltipText),
+                                   cap: NSColor(LittlePalette.tooltipCap), capGlyph: NSColor(LittlePalette.tooltipCapGlyph),
+                                   capEdge: NSColor(red: 119 / 255, green: 122 / 255, blue: 211 / 255, alpha: 1))
     }
 
     static func width(of text: String) -> CGFloat {
@@ -472,7 +474,7 @@ final class ArcTooltipLabel: NSView {
     private var pill: ProfilePill?
     private let multiline: Bool
 
-    init(text: String, keys: [String], subtitle: String? = nil, badge: String? = nil, colors: Colors = .system) {
+    init(text: String, keys: [String], subtitle: String? = nil, badge: String? = nil, colors: Colors = .little) {
         let wraps = Self.width(of: text) > Self.maxTextWidth
         multiline = wraps || subtitle != nil
         super.init(frame: .zero)

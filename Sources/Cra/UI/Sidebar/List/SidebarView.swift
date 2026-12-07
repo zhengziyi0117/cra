@@ -136,7 +136,7 @@ final class SidebarView: NSView {
         self.ui = ui
         self.actions = actions
         self.favicons = favicons
-        palette = store.focusedTheme(window: ui.windowID).palette
+        palette = store.focusedSpace(window: ui.windowID).theme.palette
         topBar = SidebarTopBarView(store: store, ui: ui, actions: actions)
         pager = SpacePagerView(store: store, ui: ui, actions: actions, favicons: favicons)
         trayHost = DownloadsTrayView(ui: ui)
@@ -227,7 +227,7 @@ final class SidebarView: NSView {
 
     private func observe() {
         var bannerHeight: CGFloat = 0
-        let (space, theme, library, trayOpen, recentCount) = withObservationTracking {
+        let (space, library, trayOpen, recentCount) = withObservationTracking {
             let space = store.focusedSpace(window: ui.windowID)
             _ = SystemAppearance.shared.isDark
             _ = store.settings.nowPlayingTint
@@ -235,7 +235,7 @@ final class SidebarView: NSView {
             _ = SidebarGlassSetting.shared.isOn
             _ = ReduceTransparency.shared.isOn
             bannerHeight = UpdateBannerView.preferredHeight
-            return (space, store.displayTheme(for: space), ui.libraryPage, ui.downloadsListOpen, DownloadHistory.shared.recent(incognito: ui.isIncognito).count)
+            return (space, ui.libraryPage, ui.downloadsListOpen, DownloadHistory.shared.recent(incognito: ui.isIncognito).count)
         } onChange: { [weak self] in
             Task { @MainActor in self?.observe() }
         }
@@ -243,21 +243,21 @@ final class SidebarView: NSView {
         let playerLook = (tint: store.settings.nowPlayingTint, glass: SidebarGlassSetting.shared.isOn,
                           reduceTransparency: ReduceTransparency.shared.isOn)
         player.setStyle(store.settings.nowPlayingStyle)
-        let paletteChanged = lastSpaceID == nil || theme.shown != shownTheme || space.id != lastSpaceID
+        let paletteChanged = lastSpaceID == nil || space.theme.shown != shownTheme || space.id != lastSpaceID
             || shownPlayerLook.map { $0 != playerLook } ?? true
-        shownTheme = theme.shown
+        shownTheme = space.theme.shown
         shownPlayerLook = playerLook
         if space.id != lastSpaceID {
             // A drag that hovered another space's icon carries the picks there; its end clears them.
             if lastSpaceID != nil, ui.draggingID == nil { ui.clearPicks() }
             lastSpaceID = space.id
         }
-        if paletteChanged || palette.isDark != theme.palette.isDark {
-            palette = theme.palette
+        if paletteChanged || palette.isDark != space.theme.palette.isDark {
+            palette = space.theme.palette
             let colors = SidebarColors(palette)
             trayHost.colors = colors
             bannerHost.colors = colors
-            let shown = theme.shown
+            let shown = space.theme.shown
             bannerHost.themeColor = shown.accent ?? shown.colors.first
             // Under the translucent sidebar the player is glass too, whatever its tint: the sidebar's own layers at
             // its bottom over a capture of what is behind the window (NowPlayingTint.glassOverlay). In the auto-hiding
@@ -764,7 +764,7 @@ final class SidebarTopBarView: NSView {
         let wasCompact = compact
         let wasHeight = preferredHeight
         compact = !store.settings.showToolbar
-        colors = SidebarColors(store.focusedTheme(window: ui.windowID).palette)
+        colors = SidebarColors(store.focusedSpace(window: ui.windowID).theme.palette)
         let tab = store.selectedTab(window: ui.windowID)
         devNav = !compact && (tab?.tab.map { store.settings.isDeveloperMode(url: $0.url) } ?? false)
         let active = ui.appActive
@@ -927,7 +927,7 @@ final class SidebarTopBarView: NSView {
     /// The ••• menu's colours: Arc's ArcMenu, dark in Dark mode and the space's light palette in Light (#287, #822).
     func moreMenuColors() -> SidebarCreationMenuColors {
         let dark = SystemAppearance.shared.isDark
-        let theme = store.focusedTheme(window: ui.windowID)
+        let theme = store.focusedSpace(window: ui.windowID).theme
         return SidebarCreationMenuColors(SidebarMoreMenu.tones(theme: dark ? theme : theme.shown, dark: dark))
     }
 
@@ -1511,7 +1511,7 @@ final class SpaceDockView: NSView {
     /// The + menu's colours: Arc's menu takes the space's palette for the Mac's appearance, dark in Dark mode and light
     /// in Light (#822).
     private func creationMenuColors() -> SidebarCreationMenuColors {
-        SidebarCreationMenuColors(ArcMenuTones(theme: store.focusedTheme(window: ui.windowID).shown, dark: SystemAppearance.shared.isDark))
+        SidebarCreationMenuColors(ArcMenuTones(theme: store.focusedSpace(window: ui.windowID).theme.shown, dark: SystemAppearance.shared.isDark))
     }
 
     /// For scenarios (#822): the colours the + menu opens with, as sRGB hex.
@@ -1554,7 +1554,7 @@ final class SpaceDockView: NSView {
         var spaces: [Space] = []
         var pending: SpaceCreationDraft?
         withObservationTracking {
-            colors = SidebarColors(store.focusedTheme(window: ui.windowID).palette)
+            colors = SidebarColors(store.focusedSpace(window: ui.windowID).theme.palette)
             incognito = store.window(ui.windowID).isIncognito
             let f = store.focusedSpaceID(window: ui.windowID)
             focused = f

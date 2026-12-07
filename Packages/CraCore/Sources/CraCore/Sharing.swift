@@ -190,7 +190,6 @@ public struct UsageStats: Codable, Equatable, Sendable {
         "developerHosts", "disabledDefaultDeveloperHosts", "ignoreCacheHosts", "autoPictureInPictureSites", "keepActiveSites", "linkRoutes", "mediaFolders", "mediaHidden",
         "downloadLocations", "newDocumentApps", "profileAutoArchive", "hasSeenImportPrompt", "toolbarDefaultMigrated", "newTabButtonDefaultMigrated", "commandBarScopeMigrated",
         "autoArchiveDays", "shareUsageStats", "askedToShare", "customBlocklists", "disabledCustomBlocklists", "strictListsVersion",
-        "uniformSpaceColors", "useCustomSpaceColor", "customSpaceColor", "customSpaceTheme",
     ]
 
     public static func changedSettings(_ settings: AppSettings) -> [String: String] {

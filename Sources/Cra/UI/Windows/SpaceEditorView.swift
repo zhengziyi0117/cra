@@ -10,8 +10,6 @@ enum SpaceProfileChoice: Hashable {
 /// Arc's theme editor (the same card Edit Theme Color… opens: pad, presets, intensity, grain, Auto / Light /
 /// Dark). Other windows make a space on Arc's Create a Space page, and edit one from its menu.
 struct SpaceEditorView: View {
-    @Environment(SidebarStore.self) private var store
-    let editorID: UUID
     let profiles: [BrowserProfile]
     /// The Default profile's name (#666).
     let defaultProfileName: String
@@ -36,10 +34,9 @@ struct SpaceEditorView: View {
                                  "📈", "🧠", "❤️", "⭐️", "🌙", "☕️", "🏃", "📷", "🎬", "🧩", "🪴", "🏔️", "🛠️", "💰", "📝", "🎯"]
 
     /// `initialProfile` is the space's starting profile (Arc: the focused space's).
-    init(editorID: UUID, profiles: [BrowserProfile], defaultProfileName: String = ProfileNames.defaultName, initialProfile: UUID? = nil,
+    init(profiles: [BrowserProfile], defaultProfileName: String = ProfileNames.defaultName, initialProfile: UUID? = nil,
          searchEngines: [ChromiumSearchEngine] = [], defaultEngineName: String = "Google",
          onSave: @escaping (String, SpaceIcon, SpaceTheme, SpaceProfileChoice, String, String?) -> Void, onCancel: @escaping () -> Void) {
-        self.editorID = editorID
         self.profiles = profiles
         self.defaultProfileName = defaultProfileName
         self.defaultEngineName = defaultEngineName
@@ -50,7 +47,7 @@ struct SpaceEditorView: View {
         self.onCancel = onCancel
         _title = State(initialValue: "")
         _icon = State(initialValue: .newSpace)
-        _theme = State(initialValue: .arcDefault)
+        _theme = State(initialValue: SpaceColorPresets.newSpaceTheme())
     }
 
     var body: some View {
@@ -77,7 +74,7 @@ struct SpaceEditorView: View {
                     Spacer(minLength: 0)
                 }
                 .frame(width: 260)
-                SpaceStyleEditor(spaceID: nil, editorID: editorID, privateTheme: { theme }) { theme = $0 }
+                SpaceStyleEditor(theme: theme) { theme = $0 }
             }
             HStack {
                 Button("Cancel") { onCancel() }.keyboardShortcut(.cancelAction)
@@ -95,8 +92,7 @@ struct SpaceEditorView: View {
 
     /// The space as the sidebar draws it, with the theme being edited.
     private var preview: some View {
-        let theme = store.usesUniformTheme(for: nil) ? store.uniformTheme : self.theme
-        return ZStack {
+        ZStack {
             SpaceBackground(palette: theme.palette)
             VStack(spacing: 6) {
                 HStack(spacing: 6) {
@@ -200,7 +196,6 @@ struct SpaceEditorView: View {
 extension Color {
     var hexString: String {
         let ns = NSColor(self).usingColorSpace(.sRGB) ?? .gray
-        func byte(_ component: CGFloat) -> Int { Int((min(1, max(0, component)) * 255).rounded()) }
-        return String(format: "#%02X%02X%02X", byte(ns.redComponent), byte(ns.greenComponent), byte(ns.blueComponent))
+        return String(format: "#%02X%02X%02X", Int(round(ns.redComponent * 255)), Int(round(ns.greenComponent * 255)), Int(round(ns.blueComponent * 255)))
     }
 }

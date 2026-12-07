@@ -85,6 +85,59 @@ enum LittleMetrics {
     static let openDuration: TimeInterval = 0.12
 }
 
+/// The Little Window's fixed colours: its tips, toast and ⌥⌘N's card, and the padlock. The strip and the
+/// "Open in" menu take theirs from the page and the Mac's appearance (CraCore LittleChromeTones).
+enum LittlePalette {
+    /// The open padlock for an http page (Arc's `hasInsecureContext`): orange on a pale orange wash.
+    /// From the capture attached to #330: strokes about #E93700, and a tile that reads #4B3B45 over the
+    /// pill's #3A3A4B, which is that orange at about 10 %.
+    static let insecure = NSColor(srgbRed: 233 / 255, green: 55 / 255, blue: 0, alpha: 1)
+    // Hover tips (measured): navy pill, lavender-white text, pale key caps with blue glyphs.
+    static let tooltip = Color(red: 10 / 255, green: 13 / 255, blue: 75 / 255)
+    static let tooltipText = Color(red: 222 / 255, green: 223 / 255, blue: 253 / 255)
+    static let tooltipBorder = Color(red: 34 / 255, green: 37 / 255, blue: 93 / 255)
+    static let tooltipCap = Color(red: 211 / 255, green: 212 / 255, blue: 253 / 255)
+    static let tooltipCapGlyph = Color(red: 40 / 255, green: 46 / 255, blue: 252 / 255)
+    /// Arc's toast in a Little Arc ("Copied Current URL", 1.171, 3 Nov 2026, sRGB): deeper than the
+    /// default dark theme's in a browser window, the same in every space.
+    static let toast: ShinyToast.Colors = (NSColor(srgbRed: 41 / 255, green: 18 / 255, blue: 77 / 255, alpha: 1),
+                                           NSColor(srgbRed: 33 / 255, green: 16 / 255, blue: 61 / 255, alpha: 1),
+                                           NSColor(srgbRed: 33 / 255, green: 14 / 255, blue: 66 / 255, alpha: 1), .white)
+    /// ⌥⌘N's card (Arc 1.172.1, 10 Nov 2026, 2x captures attached to #337): the bar #14141C to #17141B
+    /// with a #4B4A50 hairline round it, the divider #2C2B32, the ✕ a #28262D tile with a #9C9A9E glyph.
+    /// Below a bar that shrank to its rows the window shows dark navy at the top left (about #0D0B1B)
+    /// running to plum at the bottom right (about #1C0A20), with grain that isn't drawn here.
+    static let cardBar = NSColor(srgbRed: 0x15 / 255, green: 0x14 / 255, blue: 0x1C / 255, alpha: 1)
+    static let cardBarBorder = NSColor(srgbRed: 0x4B / 255, green: 0x4A / 255, blue: 0x50 / 255, alpha: 1)
+    static let cardDivider = NSColor(srgbRed: 0x2C / 255, green: 0x2B / 255, blue: 0x32 / 255, alpha: 1)
+    static let cardClose = NSColor(srgbRed: 0x28 / 255, green: 0x26 / 255, blue: 0x2D / 255, alpha: 1)
+    static let cardCloseGlyph = NSColor(srgbRed: 0x9C / 255, green: 0x9A / 255, blue: 0x9E / 255, alpha: 1)
+    static let cardTopLeft = NSColor(srgbRed: 0x0D / 255, green: 0x0B / 255, blue: 0x1B / 255, alpha: 1)
+    static let cardBottomRight = NSColor(srgbRed: 0x1C / 255, green: 0x0A / 255, blue: 0x20 / 255, alpha: 1)
+    /// Behind a Peek's bar and page, and a Little Window's until its strip has its colours.
+    static let barNS = NSColor(LittleStripTones.stripLeft)
+
+    /// The space name in "Open in Victor": the target theme's light foreground
+    /// (Arc: semanticColorPalette.dark.foregroundPrimary; Victor → #FCEDBC).
+    static func spaceName(_ theme: SpaceTheme) -> Color {
+        Color(LittleStripTones(target: theme, systemDark: SystemAppearance.shared.isDark).spaceName)
+    }
+}
+
+/// `NSColor` for a white or black wash over the strip.
+private extension NSColor {
+    convenience init(_ wash: LittleChromeTones.Wash) { self.init(white: wash.white, alpha: wash.alpha) }
+}
+
+extension LittleWindowState {
+    /// The strip's and the "Open in" menu's colours now: the page's colour, the space "Open in" names
+    /// and the Mac's appearance.
+    func chromeTones(store: SidebarStore) -> LittleChromeTones {
+        let space = store.space(targetSpaceID) ?? store.focusedSpace
+        return LittleChromeTones(page: themeColor, target: space.theme, systemDark: SystemAppearance.shared.isDark)
+    }
+}
+
 @MainActor
 final class LittleWindowController: NSWindowController, NSWindowDelegate, @preconcurrency CraBrowserDelegate {
     unowned let app: AppDelegate
@@ -195,7 +248,7 @@ final class LittleWindowController: NSWindowController, NSWindowDelegate, @preco
                                                  kind: isPeek ? .peek : .littleWindow, store: app.store, clock: app.composition.clock,
                                                  spaceID: { [weak self] in self?.peekParent?.focusedSpaceID },
                                                  tone: { [weak self] in
-                                                     guard let theme = self?.peekParent?.focusedTheme.shown else { return "#DDDDDD" }
+                                                     guard let theme = self?.peekParent?.focusedSpace.theme.shown else { return "#DDDDDD" }
                                                      return theme.accent ?? theme.colors.first ?? "#DDDDDD"
                                                  })
     /// The page's wait for its first response (GitHub #256), whether the toast shows it, and the
@@ -274,6 +327,8 @@ final class LittleWindowController: NSWindowController, NSWindowDelegate, @preco
         window.isReleasedWhenClosed = false
         window.tabbingMode = .disallowed
         window.title = "Little Window"
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.backgroundColor = LittlePalette.barNS
         window.contentView = shell
         // Tab (with Full Keyboard Access) reaches a Peek's bar buttons as they are now (ToolbarKeyboard).
         window.autorecalculatesKeyViewLoop = true
@@ -294,7 +349,17 @@ final class LittleWindowController: NSWindowController, NSWindowDelegate, @preco
             bar.onCopy = { [weak self] in self?.copyURL() }
             shell.setPeekBar(bar)
         } else {
-            shell.setToolbar(LittleToolbarView(state: state, actions: actions, store: app.store))
+            let bar = LittleToolbarView(state: state, actions: actions, store: app.store)
+            bar.onStrip = { [weak self] tones in
+                guard let self, let window = self.window else { return }
+                // The strip's colour runs on behind the page's rim.
+                let color = NSColor(tones.left)
+                window.backgroundColor = color
+                self.shell.stripColor = color
+                // The grey traffic lights are drawn for the strip: dark aqua's pale discs vanish on a light one.
+                window.standardWindowButton(.closeButton)?.superview?.appearance = NSAppearance(named: tones.light ? .aqua : .darkAqua)
+            }
+            shell.setToolbar(bar)
         }
         shell.onHover = { [weak self] h in
             guard let self, self.state.hover != h else { return }
@@ -342,21 +407,6 @@ final class LittleWindowController: NSWindowController, NSWindowDelegate, @preco
         commandHost = CommandBarView(controller: commandBar, favicons: app.favicons)
         commandPanel.contentView = commandHost
         commandPanel.delegate = self
-        observeChanges(of: { [weak self] in
-            self.map { $0.peekParent?.focusedSpaceID ?? $0.store.focusedSpaceID(window: $0.store.lastNormalWindowID) }
-        }) { [weak self] _ in self?.refreshTarget() }
-        observeChanges(of: { [weak self] in self.map { SpaceChromeColors($0.displayTheme.palette) } }) { [weak self] colors in
-            guard let self, let colors, let window = self.window else { return }
-            let appearance = NSAppearance(named: colors.isDark ? .darkAqua : .aqua)
-            window.appearance = appearance
-            self.commandBar.theme = self.displayTheme
-            self.popup?.appearance = appearance
-            if !self.isPeek { window.backgroundColor = colors.surface }
-            self.shell.applyPalette(colors)
-            (self.popup?.contentView as? LittleSpacesPopup)?.applyPalette(colors)
-            self.toast.updateColors(colors)
-            self.hideTooltip()
-        }
         commandBar.onCommit = { [weak self] s, typed, mode in self?.handleCommit(s, typed: typed, mode: mode) }
         commandBar.onClose = { [weak self] in self?.hideCommandPanel() }
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
@@ -616,6 +666,7 @@ final class LittleWindowController: NSWindowController, NSWindowDelegate, @preco
         guard isCard, let window else { return }
         isCard = false
         commandHost.card = nil
+        commandPanel.appearance = nil
         shell.isCard = false
         shell.hidesBar = false
         for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] { window.standardWindowButton(type)?.isHidden = false }
@@ -994,7 +1045,7 @@ final class LittleWindowController: NSWindowController, NSWindowDelegate, @preco
         }
         let controls = PeekControlsPanel(buttons: buttons)
         self.controls = controls
-        controls.place(parent.peekButtonFrames(), theme: parent.focusedTheme)
+        controls.place(parent.peekButtonFrames(), theme: parent.focusedSpace.theme)
         controls.alphaValue = 0
         window.alphaValue = 0
         window.setFrame(parent.peekFrame(), display: false)
@@ -1132,7 +1183,7 @@ final class LittleWindowController: NSWindowController, NSWindowDelegate, @preco
         guard let window, let parent = peekParent, let pw = parent.window, !closingPeek else { return }
         dim?.reposition(covering: parent.peekDismissArea(), of: pw)
         window.setFrame(parent.peekFrame(), display: true)
-        controls?.place(parent.peekButtonFrames(), theme: parent.focusedTheme)
+        controls?.place(parent.peekButtonFrames(), theme: parent.focusedSpace.theme)
     }
 
     /// Arc closes a Peek the way it opened, backwards: into the link it came from, where the page
@@ -1461,7 +1512,7 @@ final class LittleWindowController: NSWindowController, NSWindowDelegate, @preco
         let prefill = hasPage ? currentURL : nil
         // Suggestions come from the normal profile even when an incognito window was in front.
         app.useNormalWindow()
-        commandBar.theme = displayTheme
+        commandBar.theme = store.focusedSpace.theme.shown
         commandBar.focusedSpaceID = store.focusedSpaceID
         commandBar.spaceShown = isPeek ? nil : state.targetSpaceID
         commandBar.window = isPeek ? .peek : .littleWindow
@@ -1469,6 +1520,8 @@ final class LittleWindowController: NSWindowController, NSWindowDelegate, @preco
         commandBar.attached = false
         commandBar.panelWidth = isCard ? window.frame.width - 2 * LittleMetrics.edgeInset
             : min(LittleMetrics.commandBarWidth, window.frame.width - 40)
+        // Little Arc's palette is dark whatever macOS uses, the card's bar with it.
+        commandPanel.appearance = isCard ? NSAppearance(named: .darkAqua) : nil
         positionCommandPanel()
         if commandPanel.parent == nil { window.addChildWindow(commandPanel, ordered: .above) }
         commandBarOpenedAt = Date()
@@ -1720,13 +1773,13 @@ final class LittleWindowController: NSWindowController, NSWindowDelegate, @preco
         switch step {
         case "open": if popup == nil { openPopup() }
         case "close": closePopup()
-        case let s where s.hasPrefix("down"): (popup?.contentView as? LittleSpacesPopup)?.debugMove(down: Int(s.dropFirst(4)) ?? 1)
-        case let s where s.hasPrefix("type:"): (popup?.contentView as? LittleSpacesPopup)?.debugType(String(s.dropFirst(5)))
+        case let s where s.hasPrefix("down"): popup?.spaces?.debugMove(down: Int(s.dropFirst(4)) ?? 1)
+        case let s where s.hasPrefix("type:"): popup?.spaces?.debugType(String(s.dropFirst(5)))
         default: break
         }
         var line = "chevron=\(state.showsChevron ? 1 : 0)"
-        if let panel = popup, let window, let menu = panel.contentView as? LittleSpacesPopup {
-            let f = panel.frame, w = window.frame
+        if let panel = popup, let window, let menu = panel.spaces {
+            let f = panel.menuFrame, w = window.frame
             line += String(format: " menu=%.0fx%.0f top=%.0f right=%.0f ", f.width, f.height, w.maxY - f.maxY, w.maxX - f.maxX) + menu.debugState
         } else {
             line += " menu=closed"
@@ -1766,8 +1819,7 @@ final class LittleWindowController: NSWindowController, NSWindowDelegate, @preco
     private func showTooltip(_ text: String, caps: [String], for h: LittleHover) {
         guard let window, state.hover == h, popup == nil, !commandBar.isOpen else { return }
         let panel = LittleTooltipPanel()
-        panel.appearance = window.appearance
-        let tip = LittleTooltipView(text: text, caps: caps, colors: SpaceChromeColors(displayTheme.palette))
+        let tip = LittleTooltipView(text: text, caps: caps)
         let size = tip.frame.size
         panel.contentView = tip
         let w = window.frame.width
@@ -1804,12 +1856,13 @@ final class LittleWindowController: NSWindowController, NSWindowDelegate, @preco
         tooltipTimer?.invalidate(); hideTooltip()
         commandBar.close()
         let panel = LittlePopupPanel()
-        panel.appearance = window.appearance
-        panel.contentView = LittleSpacesPopup(state: state, store: store,
+        // The search field's caret: dark in Arc's light menu.
+        panel.appearance = NSAppearance(named: state.chromeTones(store: store).light ? .aqua : .darkAqua)
+        panel.spaces = LittleSpacesPopup(state: state, store: store,
                                               onPick: { [weak self] sid in self?.closePopup(); self?.promote(to: sid) },
                                               onClose: { [weak self] in self?.closePopup() })
         panel.delegate = self
-        panel.setFrame(LittleMoveMenu.frame(rows: store.orderedSpaces.count, in: window.frame), display: true)
+        panel.menuFrame = LittleMoveMenu.frame(rows: store.orderedSpaces.count, in: window.frame)
         window.addChildWindow(panel, ordered: .above)
         popup = panel
         state.popupOpen = true
@@ -1861,7 +1914,6 @@ final class LittleWindowController: NSWindowController, NSWindowDelegate, @preco
 
     /// The space the "Open in" button names, and Tabs ▸ "Open in <space>" with it (TabsMenu).
     var openInSpace: Space { store.space(state.targetSpaceID) ?? store.focusedSpace }
-    var displayTheme: SpaceTheme { store.displayTheme(for: openInSpace).shown }
 
     /// Move the page into a space (nil = the window's target space) as a Today
     /// tab, in the window already showing that space if there is one (Arc). The
@@ -2104,7 +2156,7 @@ final class LittleWindowController: NSWindowController, NSWindowDelegate, @preco
         guard let window, let content = window.contentView else { return }
         slowResponseShown = false
         toast.show(text, keyCap: keyCap, action: action, page: content.convert(content.bounds, to: nil), in: window,
-                   theme: displayTheme)
+                   colors: LittlePalette.toast)
     }
 
     /// The Peek's user closes (its Close button, ⌘W, Esc, a click outside) go through here. A Peek on
@@ -2240,7 +2292,7 @@ final class LittleWindowController: NSWindowController, NSWindowDelegate, @preco
         window.alphaValue = 0
         controls?.alphaValue = 0
         window.setFrame(parent.peekFrame(), display: false)
-        controls?.place(parent.peekButtonFrames(), theme: parent.focusedTheme)
+        controls?.place(parent.peekButtonFrames(), theme: parent.focusedSpace.theme)
         shell.layoutSubtreeIfNeeded()
         closingPeek = false
         openingPeek = true
@@ -2489,13 +2541,15 @@ final class LittleWindowController: NSWindowController, NSWindowDelegate, @preco
         if !loading, browser === self.browser {
             ToolbarSampler.sample(browser, background: { [weak self] in self?.pageBackground }) { [weak self, weak browser] hex in
                 guard let self, let browser, browser === self.browser, !browser.isLoading else { return }
-                self.state.themeColor = hex
+                self.stripColor.sampled(hex)
+                self.state.themeColor = self.stripColor.hex
             }
         }
         syncSlowResponse(browser)
     }
 
     func browser(_ browser: CraBrowser, didChangeCommittedLoad committed: Bool) {
+        if committed, browser === self.browser { stripColor.committed() }
         if committed { AppLinkPrompt.pageLoaded(browser) }
         syncSlowResponse(browser)
     }
@@ -2529,7 +2583,7 @@ final class LittleWindowController: NSWindowController, NSWindowDelegate, @preco
                            CraLog.note("Little Window: page \(host) stopped from the notice")
                            browser?.stopLoading()
                        },
-                       page: content.convert(content.bounds, to: nil), in: window, theme: displayTheme,
+                       page: content.convert(content.bounds, to: nil), in: window, colors: LittlePalette.toast,
                        onClose: { [weak self] in
                            self?.slowResponse.close()
                            self?.slowResponseShown = false
@@ -2557,13 +2611,22 @@ final class LittleWindowController: NSWindowController, NSWindowDelegate, @preco
         }
     }
 
-    func browser(_ browser: CraBrowser, didReportThemeColor hex: String) { state.themeColor = hex }
+    func browser(_ browser: CraBrowser, didReportThemeColor hex: String) {
+        stripColor.sampled(hex)
+        state.themeColor = stripColor.hex
+    }
+    /// The strip's page colour: the page's background as soon as it is reported, then its corner's reading.
+    private var stripColor = LittleStripColor()
     /// The page's own background as the engine last reported it ("" while a new page has none), for the bar's sample.
     private var pageBackground = ""
     /// The page window trails the shell during a fast resize; the gap shows the page's colour
     /// (Arc's canvas while a new page has none yet).
     func browser(_ browser: CraBrowser, didReportBackgroundColor hex: String) {
-        if browser === self.browser { pageBackground = hex }
+        if browser === self.browser {
+            pageBackground = hex
+            stripColor.background(hex)
+            if state.themeColor != stripColor.hex { state.themeColor = stripColor.hex }
+        }
         shell.page.layer?.backgroundColor = (hex.isEmpty ? CraBrowser.pageCanvasColor : NSColor(Color(hex: hex))).cgColor
     }
     func browser(_ browser: CraBrowser, didChangeStatusMessage message: String) {}
@@ -3152,11 +3215,15 @@ final class LittleShellView: NSView {
     }
     private let cardBackground = CAGradientLayer()
     private var trackingArea: NSTrackingArea?
+    /// Behind the strip and around the page: the strip's left colour.
+    var stripColor = LittlePalette.barNS { didSet { layer?.backgroundColor = stripColor.cgColor } }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
+        layer?.backgroundColor = stripColor.cgColor
         // Top left to bottom right (the layer's y runs up).
+        cardBackground.colors = [LittlePalette.cardTopLeft.cgColor, LittlePalette.cardBottomRight.cgColor]
         cardBackground.startPoint = CGPoint(x: 0, y: 1)
         cardBackground.endPoint = CGPoint(x: 1, y: 0)
         cardBackground.isHidden = true
@@ -3172,11 +3239,6 @@ final class LittleShellView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError() }
-
-    func applyPalette(_ colors: SpaceChromeColors) {
-        layer?.backgroundColor = colors.surface.cgColor
-        cardBackground.colors = colors.gradient.map(\.cgColor)
-    }
 
     func setPeekBar(_ bar: PeekBarView) {
         toolbarHost.removeFromSuperview()
@@ -3460,9 +3522,9 @@ final class LittleTooltipPanel: NSPanel {
     }
 }
 
-/// A 28 pt hover tip with 14 pt semibold text and 20 pt key caps.
+/// Arc's hover tip: 28pt navy pill, 14pt semibold text, 20pt key caps.
 final class LittleTooltipView: NSView {
-    init(text: String, caps: [String], colors: SpaceChromeColors) {
+    init(text: String, caps: [String]) {
         super.init(frame: .zero)
         let font = NSFont.systemFont(ofSize: 14, weight: .semibold)
         let textW = ceil((text as NSString).size(withAttributes: [.font: font]).width)
@@ -3472,27 +3534,27 @@ final class LittleTooltipView: NSView {
         setFrameSize(NSSize(width: pillW + 4, height: 32))
         let pill = NSView(frame: NSRect(x: 2, y: 2, width: pillW, height: 28))
         pill.wantsLayer = true
-        pill.layer?.backgroundColor = colors.surface.cgColor
+        pill.layer?.backgroundColor = NSColor(LittlePalette.tooltip).cgColor
         pill.layer?.cornerRadius = 10
         pill.layer?.cornerCurve = .continuous
         pill.layer?.borderWidth = 1
-        pill.layer?.borderColor = colors.outline.cgColor
+        pill.layer?.borderColor = NSColor(LittlePalette.tooltipBorder).cgColor
         addSubview(pill)
         let label = NSTextField.sidebarLabel(size: 14, weight: .semibold)
         label.stringValue = text
-        label.textColor = colors.text
+        label.textColor = NSColor(LittlePalette.tooltipText)
         label.frame = NSRect(x: 10 - SidebarText.inset, y: (28 - 17) / 2, width: textW + 2 * SidebarText.inset, height: 17)
         pill.addSubview(label)
         var x = 10 + textW + 6 + 2
         for c in caps {
             let cap = NSView(frame: NSRect(x: x, y: 4, width: 20, height: 20))
             cap.wantsLayer = true
-            cap.layer?.backgroundColor = colors.pill.cgColor
+            cap.layer?.backgroundColor = NSColor(LittlePalette.tooltipCap).cgColor
             cap.layer?.cornerRadius = 5
             cap.layer?.cornerCurve = .continuous
             let glyph = NSTextField.sidebarLabel(size: 12, weight: .semibold)
             glyph.stringValue = c
-            glyph.textColor = colors.text
+            glyph.textColor = NSColor(LittlePalette.tooltipCapGlyph)
             glyph.alignment = .center
             glyph.frame = NSRect(x: -SidebarText.inset, y: (20 - 15) / 2, width: 20 + 2 * SidebarText.inset, height: 15)
             cap.addSubview(glyph)
@@ -3508,6 +3570,26 @@ final class LittleTooltipView: NSView {
 final class LittlePopupPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+    /// Room round the menu for its shadow. Arc draws the menu in a transparent window with a soft shadow and no
+    /// rim; the window server's shadow drew a grey rim round Arc's light menu.
+    static let shadowMargin: CGFloat = 12
+    private let menuShadow = CALayer()
+    /// The menu, inset by the shadow's margin.
+    var spaces: LittleSpacesPopup? {
+        didSet {
+            oldValue?.removeFromSuperview()
+            guard let spaces, let host = contentView else { return }
+            spaces.frame = host.bounds.insetBy(dx: Self.shadowMargin, dy: Self.shadowMargin)
+            spaces.autoresizingMask = [.width, .height]
+            host.addSubview(spaces)
+        }
+    }
+    /// The menu's own frame on screen (the window is larger by the shadow's margin).
+    var menuFrame: NSRect {
+        get { frame.insetBy(dx: Self.shadowMargin, dy: Self.shadowMargin) }
+        set { setFrame(newValue.insetBy(dx: -Self.shadowMargin, dy: -Self.shadowMargin), display: true) }
+    }
+
     init() {
         super.init(contentRect: NSRect(x: 0, y: 0, width: LittleMoveMenu.width, height: 150),
                    styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView], backing: .buffered, defer: false)
@@ -3515,11 +3597,48 @@ final class LittlePopupPanel: NSPanel {
         level = .floating
         backgroundColor = .clear
         isOpaque = false
-        hasShadow = true
+        hasShadow = false
+        let host = LittlePopupShadowView(shadowLayer: menuShadow)
+        host.wantsLayer = true
+        menuShadow.shadowColor = NSColor.black.cgColor
+        menuShadow.shadowOpacity = 0.2
+        menuShadow.shadowRadius = 5
+        menuShadow.shadowOffset = CGSize(width: 0, height: -2)
+        host.layer?.addSublayer(menuShadow)
+        contentView = host
         hidesOnDeactivate = false
         // Arc's menu is whole in the first frame after the click (#331): no system fade.
         animationBehavior = .none
         collectionBehavior = [.fullScreenAuxiliary, .moveToActiveSpace]
+    }
+}
+
+/// The menu's window behind it: transparent, with the menu's shadow, which follows its size.
+private final class LittlePopupShadowView: NSView {
+    private let shadowLayer: CALayer
+
+    init(shadowLayer: CALayer) {
+        self.shadowLayer = shadowLayer
+        super.init(frame: .zero)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        let menu = bounds.insetBy(dx: LittlePopupPanel.shadowMargin, dy: LittlePopupPanel.shadowMargin)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        shadowLayer.frame = bounds
+        shadowLayer.shadowPath = CGPath(roundedRect: menu, cornerWidth: LittleMoveMenu.cornerRadius, cornerHeight: LittleMoveMenu.cornerRadius,
+                                   transform: nil)
+        CATransaction.commit()
+    }
+
+    /// Only the menu takes clicks; its shadow doesn't.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        return hit === self ? nil : hit
     }
 }
 
@@ -3540,8 +3659,9 @@ final class LittleToolbarView: NSView {
     /// The magnifier, or the open padlock for a page that isn't served over https (#330).
     private let search = NSImageView()
     private var isInsecure = false
-    /// For `cra://debug?littleShown`: the strip's gradient ends and the space name's colour as drawn
-    /// (#549), the padlock and the pill's text.
+    /// For `cra://debug?littleShown`: whether the strip is drawn as light, the traffic lights' appearance, the
+    /// address's colour, the strip's gradient ends and the space name's colour as drawn (#549), the padlock and the
+    /// pill's text.
     var debugReadout: String {
         func hex(_ c: Any?) -> String {
             guard let c, CFGetTypeID(c as CFTypeRef) == CGColor.typeID else { return "-" }
@@ -3549,9 +3669,16 @@ final class LittleToolbarView: NSView {
         }
         let label = openLabel.attributedStringValue
         let name = label.length > 0 ? label.attribute(.foregroundColor, at: label.length - 1, effectiveRange: nil) as? NSColor : nil
-        return "gradient=\(hex(gradient.colors?.first))-\(hex(gradient.colors?.last)) name=\(name.map { Color(nsColor: $0).hexString } ?? "-") "
+        let lights = window?.standardWindowButton(.closeButton)?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
+        return "light=\(tones?.light == true ? 1 : 0) buttons=\(lights == .aqua ? "light" : lights == .darkAqua ? "dark" : "-") "
+            + "text=\(urlLabel.textColor.map { Color(nsColor: $0).hexString } ?? "-") "
+            + "gradient=\(hex(gradient.colors?.first))-\(hex(gradient.colors?.last)) name=\(name.map { Color(nsColor: $0).hexString } ?? "-") "
             + "padlock=\(isInsecure ? 1 : 0) address=\(urlLabel.stringValue)"
     }
+    /// The colours the strip is drawn in, from the page's colour and the Mac's appearance.
+    private var tones: LittleChromeTones?
+    /// Told the strip's colours, for the window behind the page's rim and its traffic lights; at once when set.
+    var onStrip: ((LittleChromeTones) -> Void)? { didSet { if let tones { onStrip?(tones) } } }
     private let urlLabel = NSTextField.sidebarLabel(size: 13)
     private let puzzle = LittleIconView(symbol: "puzzlepiece.extension", size: 15)
     private let link = LittleIconView(symbol: "link", size: 14)
@@ -3586,7 +3713,6 @@ final class LittleToolbarView: NSView {
         search.imageScaling = .scaleNone
         showSecurity(insecure: false)
         pill.addSubview(search)
-        urlLabel.textColor = NSColor.secondaryLabelColor
         urlLabel.alignment = .center
         pill.addSubview(urlLabel)
         pill.addSubview(puzzle)
@@ -3605,14 +3731,12 @@ final class LittleToolbarView: NSView {
         badge.layer?.cornerRadius = 4
         badge.layer?.cornerCurve = .continuous
         badgeLabel.stringValue = "⌘O"
-        badgeLabel.textColor = NSColor.secondaryLabelColor
         badge.addSubview(badgeLabel)
         openPart.addSubview(badge)
         divider.wantsLayer = true
         openButton.addSubview(divider)
         chevronPart.wantsLayer = true
         chevron.imageScaling = .scaleNone
-        chevron.contentTintColor = NSColor.secondaryLabelColor
         chevronPart.addSubview(chevron)
         openButton.addSubview(chevronPart)
         observe()
@@ -3623,19 +3747,15 @@ final class LittleToolbarView: NSView {
     override var isFlipped: Bool { true }
 
     private func observe() {
-        let (url, hover, popupOpen, space, palette, spaces, profile, waiting) = withObservationTracking {
-            let space = store.space(state.targetSpaceID) ?? store.focusedSpace
-            return (state.url, state.hover, state.popupOpen, space, store.displayTheme(for: space).palette, store.spaceOrder.count,
+        let (url, hover, popupOpen, space, spaces, profile, waiting, tones) = withObservationTracking {
+            (state.url, state.hover, state.popupOpen, store.space(state.targetSpaceID) ?? store.focusedSpace, store.spaceOrder.count,
              // Arc's shouldShowProfileIndicators: only once there is a profile besides Default.
-             store.profiles.isEmpty ? nil : store.profileName(state.profileID), state.awaitsFirstResponse)
+             store.profiles.isEmpty ? nil : store.profileName(state.profileID), state.awaitsFirstResponse,
+             state.chromeTones(store: store))
         } onChange: { [weak self] in
             Task { @MainActor in self?.observe() }
         }
-        let colors = SpaceChromeColors(palette)
-        openButton.layer?.backgroundColor = colors.pill.cgColor
-        openButton.layer?.borderColor = colors.outline.cgColor
-        badge.layer?.backgroundColor = colors.pill.cgColor
-        divider.layer?.backgroundColor = colors.outline.cgColor
+        if tones != self.tones { paint(tones) }
         let chevronShown = LittleMoveMenu.showsChevron(spaces: spaces)
         if state.showsChevron != chevronShown { state.showsChevron = chevronShown }
         divider.isHidden = !chevronShown
@@ -3645,38 +3765,55 @@ final class LittleToolbarView: NSView {
         // Arc keeps the magnifier while a first response is awaited.
         showSecurity(insecure: !waiting && LittleAddress.isInsecure(url))
         pill.toolTip = url
-        pill.layer?.backgroundColor = (hover == .pill ? colors.hover : colors.pill).cgColor
-        puzzle.update(hovered: hover == .puzzle, colors: colors)
-        link.update(hovered: hover == .link, colors: colors)
+        pill.layer?.backgroundColor = NSColor(hover == .pill ? tones.pillHover : tones.pill).cgColor
+        puzzle.hovered = hover == .puzzle
+        link.hovered = hover == .link
         profileChip.isHidden = profile == nil
         profileChip.name = profile ?? ""
-        profileChip.update(hovered: hover == .profile, colors: colors)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        gradient.colors = colors.gradient.map(\.cgColor)
-        CATransaction.commit()
+        profileChip.hovered = hover == .profile
         let openTitle = SpaceMenuTitle.named(space.title, prefix: "Open in ")
         let text = NSMutableAttributedString(string: "Open in ", attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .medium),
-                                                                             .foregroundColor: NSColor.secondaryLabelColor])
+                                                                             .foregroundColor: NSColor(tones.label)])
         text.append(NSAttributedString(string: openTitle.displayedName, attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .bold),
-                                                                         .foregroundColor: colors.text]))
+                                                                         .foregroundColor: NSColor(tones.spaceName)]))
         openLabel.attributedStringValue = text
         openButton.toolTip = "Open this page in \(space.title) as a tab (⌘O)"
-        openPart.layer?.backgroundColor = hover == .open ? colors.hover.cgColor : nil
-        chevronPart.layer?.backgroundColor = hover == .chevron ? colors.hover.cgColor : nil
+        openPart.layer?.backgroundColor = hover == .open ? NSColor(tones.buttonHover).cgColor : nil
+        chevronPart.layer?.backgroundColor = hover == .chevron ? NSColor(tones.buttonHover).cgColor : nil
         chevron.image = SidebarSymbols.image(popupOpen ? "chevron.up" : "chevron.down", size: 10, weight: .bold)
         needsLayout = true
     }
 
+    /// Draws the strip and its controls in `tones`: the page's colour, or Arc's strip for the Mac's
+    /// appearance before the page has one.
+    private func paint(_ tones: LittleChromeTones) {
+        self.tones = tones
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        gradient.colors = [NSColor(tones.left).cgColor, NSColor(tones.right).cgColor]
+        openButton.layer?.backgroundColor = NSColor(tones.button).cgColor
+        openButton.layer?.borderColor = NSColor(tones.buttonBorder).cgColor
+        badge.layer?.backgroundColor = NSColor(tones.badge).cgColor
+        divider.layer?.backgroundColor = NSColor(tones.buttonBorder).cgColor
+        CATransaction.commit()
+        urlLabel.textColor = NSColor(tones.text)
+        badgeLabel.textColor = NSColor(tones.badgeText)
+        chevron.contentTintColor = NSColor(tones.label)
+        showSecurity(insecure: isInsecure)
+        puzzle.tones = tones
+        link.tones = tones
+        profileChip.tones = tones
+        onStrip?(tones)
+    }
+
     /// The pill starts with a magnifier; a page that isn't served over https gets Arc's open padlock
     /// instead, orange on a pale orange tile (#330).
-    private static let insecureColor = NSColor(hex: "#E93700")
-
     private func showSecurity(insecure: Bool) {
         isInsecure = insecure
-        search.layer?.backgroundColor = insecure ? Self.insecureColor.withAlphaComponent(0.10).cgColor : nil
+        let padlock = tones.map { NSColor($0.padlock) } ?? LittlePalette.insecure
+        search.layer?.backgroundColor = insecure ? padlock.withAlphaComponent(0.10).cgColor : nil
         search.image = SidebarSymbols.image(insecure ? "lock.open" : "magnifyingglass", size: 13, weight: .medium)
-        search.contentTintColor = insecure ? Self.insecureColor : NSColor.secondaryLabelColor
+        search.contentTintColor = insecure ? padlock : tones.map { NSColor($0.icon) }
     }
 
     override func layout() {
@@ -3793,9 +3930,14 @@ final class LittleProfileChip: NSView {
     private let chevron = NSImageView()
     private static let font = NSFont.systemFont(ofSize: 11, weight: .medium)
     var name = "" { didSet { if name != oldValue { label.stringValue = name; needsLayout = true } } }
-    func update(hovered: Bool, colors: SpaceChromeColors) {
-        layer?.backgroundColor = (hovered ? colors.hover : colors.pill).cgColor
-        let ink: NSColor = hovered ? .labelColor : .secondaryLabelColor
+    var hovered = false { didSet { paint() } }
+    /// The strip's colours: white at 31/255 on a dark strip as Arc draws it, black on a light one.
+    var tones: LittleChromeTones? { didSet { paint() } }
+
+    private func paint() {
+        guard let tones else { return }
+        layer?.backgroundColor = NSColor(hovered ? tones.chipHover : tones.chip).cgColor
+        let ink = NSColor(hovered ? tones.iconHot : tones.text)
         label.textColor = ink
         face.ink = ink
         chevron.contentTintColor = ink
@@ -3817,6 +3959,7 @@ final class LittleProfileChip: NSView {
         addSubview(face)
         addSubview(label)
         addSubview(chevron)
+        hovered = false
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -3836,9 +3979,13 @@ final class LittleProfileChip: NSView {
 /// Icon in the pill: 26pt hover square, brighter glyph.
 private final class LittleIconView: NSView {
     private let glyph = NSImageView()
-    func update(hovered: Bool, colors: SpaceChromeColors) {
-        glyph.contentTintColor = hovered ? .labelColor : .secondaryLabelColor
-        layer?.backgroundColor = hovered ? colors.hover.cgColor : nil
+    var hovered = false { didSet { paint() } }
+    var tones: LittleChromeTones? { didSet { paint() } }
+
+    private func paint() {
+        guard let tones else { return }
+        glyph.contentTintColor = NSColor(hovered ? tones.iconHot : tones.icon)
+        layer?.backgroundColor = hovered ? NSColor(tones.iconHover).cgColor : nil
     }
 
     init(symbol: String, size: CGFloat) {
@@ -3848,7 +3995,6 @@ private final class LittleIconView: NSView {
         layer?.cornerCurve = .continuous
         glyph.image = SidebarSymbols.image(symbol, size: size)
         glyph.imageScaling = .scaleNone
-        glyph.contentTintColor = NSColor.secondaryLabelColor
         glyph.frame = bounds
         glyph.autoresizingMask = [.width, .height]
         addSubview(glyph)
@@ -3880,41 +4026,48 @@ final class LittleSpacesPopup: NSView, NSTextFieldDelegate {
     private var iconColors: [String] = []
     private var selected = 0 { didSet { refreshSelection(); revealSelected() } }
     private var revealOnLayout = true
+    /// The strip's colours as the menu opens: Arc's light menu under a light strip, its navy one under a
+    /// dark strip.
+    private let tones: LittleChromeTones
 
     init(state: LittleWindowState, store: SidebarStore, onPick: @escaping (UUID) -> Void, onClose: @escaping () -> Void) {
         self.state = state
         self.store = store
         self.onPick = onPick
         self.onClose = onClose
+        tones = state.chromeTones(store: store)
         super.init(frame: .zero)
         wantsLayer = true
+        layer?.backgroundColor = NSColor(tones.button).cgColor
         layer?.cornerRadius = LittleMoveMenu.cornerRadius
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
         layer?.borderWidth = LittleMoveMenu.border
+        layer?.borderColor = NSColor(tones.buttonBorder).cgColor
         let h = LittleMoveMenu.headerHeight
         let glass = NSImageView(frame: NSRect(x: 16, y: 0, width: 14, height: h))
         glass.image = SidebarSymbols.image("magnifyingglass", size: 13, weight: .medium)
-        glass.contentTintColor = .secondaryLabelColor
+        glass.contentTintColor = NSColor(tones.menuGlyph)
         glass.imageScaling = .scaleNone
         addSubview(glass)
         field.isBordered = false
         field.drawsBackground = false
         field.focusRingType = .none
         field.font = .systemFont(ofSize: 13)
-        field.textColor = .labelColor
+        field.textColor = tones.light ? NSColor(tones.menuTitle) : NSColor.white.withAlphaComponent(0.9)
         field.placeholderAttributedString = NSAttributedString(string: "Search Spaces...", attributes: [
-            .font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.placeholderTextColor])
+            .font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor(tones.menuPlaceholder)])
         field.usesSingleLineMode = true
         field.cell?.isScrollable = true
         field.delegate = self
         addSubview(field)
         // Arc 1.172.1: a plain ∧ after an 18 pt rule (1.168 had a filled 28 pt button).
         divider.wantsLayer = true
+        divider.layer?.backgroundColor = NSColor(tones.buttonBorder).cgColor
         addSubview(divider)
         let up = NSImageView(frame: NSRect(x: 0, y: 0, width: 16, height: 16))
         up.image = SidebarSymbols.image("chevron.up", size: 11, weight: .semibold)
-        up.contentTintColor = .secondaryLabelColor
+        up.contentTintColor = NSColor(tones.menuGlyph)
         up.imageScaling = .scaleNone
         close.addSubview(up)
         addSubview(close)
@@ -3928,18 +4081,8 @@ final class LittleSpacesPopup: NSView, NSTextFieldDelegate {
         addSubview(scroll)
         empty.stringValue = "No results"
         empty.alignment = .center
-        empty.textColor = .secondaryLabelColor
+        empty.textColor = NSColor(tones.menuGlyph)
         addSubview(empty)
-        applyPalette(SpaceChromeColors(store.displayTheme(for: store.space(state.targetSpaceID) ?? store.focusedSpace).palette))
-    }
-
-    private var selectionColor = NSColor.clear
-
-    func applyPalette(_ colors: SpaceChromeColors) {
-        layer?.backgroundColor = colors.surface.cgColor
-        layer?.borderColor = colors.outline.cgColor
-        divider.layer?.backgroundColor = colors.outline.cgColor
-        selectionColor = colors.hover
         rebuild()
     }
 
@@ -3967,8 +4110,7 @@ final class LittleSpacesPopup: NSView, NSTextFieldDelegate {
             tile.wantsLayer = true
             tile.layer?.cornerRadius = LittleMoveMenu.tileRadius
             tile.layer?.cornerCurve = .continuous
-            let theme = store.displayTheme(for: s).shown
-            let fill = theme.accent ?? theme.colors.first ?? "#888888"
+            let fill = s.theme.shown.accent ?? s.theme.shown.colors.first ?? "#888888"
             tile.layer?.backgroundColor = NSColor(hex: fill).cgColor
             // Arc 1.172.1: a 12 pt emoji, centred (a 🍎 12.5 pt wide in the 26 pt tile).
             let emoji = NSTextField.sidebarLabel(size: 12)
@@ -3989,7 +4131,7 @@ final class LittleSpacesPopup: NSView, NSTextFieldDelegate {
             row.addSubview(tile)
             let title = NSTextField.sidebarLabel(size: LittleMoveMenu.titleSize, weight: .semibold)
             title.stringValue = s.title
-            title.textColor = .labelColor
+            title.textColor = NSColor(tones.menuTitle)
             let tx = LittleMoveMenu.textX
             title.frame = NSRect(x: tx - SidebarText.inset, y: (rh - 16) / 2,
                                  width: LittleMoveMenu.width - tx - 14 + 2 * SidebarText.inset, height: 16)
@@ -3999,9 +4141,9 @@ final class LittleSpacesPopup: NSView, NSTextFieldDelegate {
         }
         empty.isHidden = !list.isEmpty
         // The menu grows and shrinks with the list, its top edge where it was.
-        if let window {
-            let f = window.frame, h = LittleMoveMenu.frame(rows: list.count, in: .zero).height
-            if f.height != h { window.setFrame(NSRect(x: f.minX, y: f.maxY - h, width: f.width, height: h), display: true) }
+        if let panel = window as? LittlePopupPanel {
+            let f = panel.menuFrame, h = LittleMoveMenu.frame(rows: list.count, in: .zero).height
+            if f.height != h { panel.menuFrame = NSRect(x: f.minX, y: f.maxY - h, width: f.width, height: h) }
         }
         needsLayout = true
         refreshSelection()
@@ -4009,7 +4151,7 @@ final class LittleSpacesPopup: NSView, NSTextFieldDelegate {
 
     private func refreshSelection() {
         for (i, r) in rows.enumerated() {
-            r.layer?.backgroundColor = i == selected ? selectionColor.cgColor : nil
+            r.layer?.backgroundColor = i == selected ? NSColor(tones.buttonHover).cgColor : nil
         }
     }
 
@@ -4053,6 +4195,7 @@ final class LittleSpacesPopup: NSView, NSTextFieldDelegate {
         let name = { (i: Int) in self.list.indices.contains(i) ? self.list[i].title : "-" }
         return String(format: "rows=%d first=%@ selected=%@ scroll=%.0f inView=%d empty=%d", list.count, name(0), name(selected),
                       clip.minY, shown ? 1 : 0, empty.isHidden ? 0 : 1)
+            + " fill=\(Color(tones.button).hexString) names=\(Color(tones.menuTitle).hexString)"
             + (iconColors.isEmpty ? "" : " icons=" + iconColors.joined(separator: ","))
     }
 

@@ -35,8 +35,6 @@ final class FavoritePreviewCard {
         /// A pinned tab's row: the card goes right of this view (the sidebar's list), level with
         /// the row's top, instead of under a favorite's tile.
         weak var beside: NSView?
-        /// The surface and ink of the tab's space; nil (scenarios) is Arc Default's.
-        var colors: SpaceChromeColors?
     }
 
     private var panel: PreviewPanel?
@@ -256,7 +254,7 @@ final class FavoritePreviewCard {
 
     private func showIfReady() {
         guard wantsShow, panel == nil, let tile, let window = tile.window, let view = content() else { return }
-        let p = PreviewPanel(content: view, colors: target?.colors)
+        let p = PreviewPanel(content: view)
         let t = window.convertToScreen(tile.convert(tile.bounds, to: nil))
         if let list = target?.beside, list.window === window {
             // A pinned tab: right of the sidebar as Arc's folder preview is, level with the row,
@@ -276,7 +274,6 @@ final class FavoritePreviewCard {
         panel = p
         let size = p.cardFrame.size
         CraLog.note("preview card shown: \(Int(size.width))x\(Int(size.height))\(target?.beside == nil ? "" : " pinned")")
-        CraLog.note("preview card colors: \(p.colors.readout)")
     }
 
     /// cra://debug?previewFill (#992): the shown card's background colour, or "none".
@@ -395,7 +392,6 @@ extension FavoritePreviewCard.Target {
             t.fetchChecks = { LiveFolderManager.shared.fetchChecks(for: $0, tab: id) }
         }
         t.beside = beside
-        t.colors = store.chromeColors(ofItem: id)
         return t
     }
 }
@@ -420,8 +416,7 @@ final class MeetingReminder {
         return !tile.visibleRect.isEmpty
     }
 
-    func update(tile: NSView, colors: SpaceChromeColors?, favorite: String?, events: [CalendarPreview.Event], timing: CalendarPreview.LinkTiming,
-                join: @escaping (String) -> Void) {
+    func update(tile: NSView, favorite: String?, events: [CalendarPreview.Event], timing: CalendarPreview.LinkTiming, join: @escaping (String) -> Void) {
         let meeting = favorite == nil ? nil : CalendarPreview.meetingToJoin(in: events, now: Date(), timing: timing,
                                                                             dismissed: LiveCalendarClient.shared.dismissed)
         let step = MeetingCardStep.next(shown: shown, ownerIsCaller: owner === tile, ownerOnScreen: owner.map(Self.isOnScreen) ?? false,
@@ -437,7 +432,7 @@ final class MeetingReminder {
                                                dismiss: { [weak self] in self?.close(); LiveCalendarClient.shared.dismiss(meeting) }))
         if step == .update, let panel { panel.replace(view); return }
         close()
-        let p = PreviewPanel(content: view, colors: colors)
+        let p = PreviewPanel(content: view)
         let t = window.convertToScreen(tile.convert(tile.bounds, to: nil))
         p.place(cardTopLeft: NSPoint(x: window.sidebarSide.cardMinX(beside: t, gap: -4, width: p.cardFrame.width), y: t.minY + 3.5))
         window.addChildWindow(p, ordered: .above)
@@ -507,16 +502,10 @@ private final class PreviewPanel: NSPanel {
     static let margin: CGFloat = 24
     private let card = NSView()
     private var host: NSHostingView<AnyView>
-    let colors: SpaceChromeColors
 
-    /// The card in its space's surface, outline and light or dark (SpaceChromeColors), as the
-    /// space's tooltips and toasts.
-    init(content: AnyView, colors: SpaceChromeColors?) {
-        let colors = colors ?? SpaceChromeColors(SpaceTheme.arcDefault.palette)
-        self.colors = colors
-        host = FirstMouseHostingView(rootView: AnyView(content.environment(\.cardTones, CardTones(colors))))
+    init(content: AnyView) {
+        host = FirstMouseHostingView(rootView: content)
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        appearance = colors.appearance
         backgroundColor = .clear
         isOpaque = false
         hasShadow = false
@@ -528,11 +517,6 @@ private final class PreviewPanel: NSPanel {
         root.wantsLayer = true
         contentView = root
         card.wantsLayer = true
-        card.layer?.backgroundColor = colors.surface.cgColor
-        card.layer?.cornerRadius = 10
-        card.layer?.cornerCurve = .continuous
-        card.layer?.borderWidth = 1
-        card.layer?.borderColor = colors.outline.cgColor
         card.layer?.shadowColor = NSColor.black.cgColor
         card.layer?.shadowOpacity = 0.35
         card.layer?.shadowRadius = 10
@@ -580,7 +564,7 @@ private final class PreviewPanel: NSPanel {
 
     func replace(_ view: AnyView) {
         let top = NSPoint(x: frame.minX, y: frame.maxY)
-        host.rootView = AnyView(view.environment(\.cardTones, CardTones(colors)))
+        host.rootView = view
         fit()
         setFrameTopLeftPoint(top)
     }
@@ -662,52 +646,23 @@ private final class TrackingView: NSView {
 
 // MARK: - Views
 
-/// Text on the card follows its light or dark; its fill and edge are the panel's (PreviewPanel).
+/// The card's colours for the Mac's appearance: Arc's light card in Light mode, its dark one in Dark (CraCore
+/// FavoritePreviewTones, #992). Read when the card's views are made, which is each time it shows.
 private enum CardStyle {
-    static func tone(_ light: NSColor, _ dark: NSColor) -> Color {
-        Color(nsColor: NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light })
-    }
-    static let line = Color.primary.opacity(0.08)
-    static let text = Color.primary.opacity(0.9)
-    static let body = Color.primary.opacity(0.78)
-    static let secondary = Color.primary.opacity(0.5)
-    static let hover = Color.primary.opacity(0.07)
+    static var tones: FavoritePreviewTones { FavoritePreviewTones(dark: SystemAppearance.shared.isDark) }
+    static func color(_ i: FavoritePreviewTones.Ink) -> Color { Color(.sRGB, red: i.rgb.r, green: i.rgb.g, blue: i.rgb.b, opacity: i.alpha) }
+    static var fill: Color { color(tones.fill) }
+    static var edge: Color { color(tones.edge) }
+    static var line: Color { color(tones.line) }
+    static var text: Color { color(tones.text) }
+    static var secondary: Color { color(tones.secondary) }
+    static var hover: Color { color(tones.hover) }
+    static var muted: Color { color(tones.muted) }
 
     static func card<V: View>(_ v: V) -> some View {
-        v.clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-    }
-}
-
-/// Opaque fills on the card, a step from its space's surface toward the ink.
-private struct CardTones {
-    var button = Color(white: 0.14), buttonHover = Color(white: 0.2)
-    var block = Color(white: 0.22), blockHover = Color(white: 0.27)
-
-    init() {}
-
-    @MainActor init(_ colors: SpaceChromeColors) {
-        (button, buttonHover) = (Color(nsColor: colors.raised(0.1)), Color(nsColor: colors.raised(0.16)))
-        (block, blockHover) = (Color(nsColor: colors.raised(0.16)), Color(nsColor: colors.raised(0.24)))
-    }
-}
-
-private struct CardTonesKey: EnvironmentKey {
-    static let defaultValue = CardTones()
-}
-
-extension EnvironmentValues {
-    fileprivate var cardTones: CardTones {
-        get { self[CardTonesKey.self] }
-        set { self[CardTonesKey.self] = newValue }
-    }
-}
-
-@MainActor
-extension SidebarStore {
-    /// The surface and ink of the space an item is in (its display theme: the shared one under
-    /// "Use the same color for all Spaces").
-    func chromeColors(ofItem id: UUID) -> SpaceChromeColors {
-        SpaceChromeColors((spaceID(ofItem: id).flatMap(space).map(displayTheme(for:)) ?? .arcDefault).palette)
+        v.background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(fill))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(edge, lineWidth: 1))
     }
 }
 
@@ -719,7 +674,7 @@ private struct SignInCard: View {
     var body: some View {
         CardStyle.card(
             VStack(spacing: 8) {
-                Text(text).font(.system(size: 13)).multilineTextAlignment(.center).foregroundStyle(CardStyle.body)
+                Text(text).font(.system(size: 13)).multilineTextAlignment(.center).foregroundStyle(CardStyle.muted)
                 Button("Sign In", action: signIn).buttonStyle(.borderedProminent).controlSize(.small)
             }
             .padding(.vertical, 14).padding(.horizontal, 16)
@@ -734,16 +689,15 @@ private struct RoundButton: View {
     var label: String
     let run: (CGPoint) -> Void
     @State private var hovered = false
-    @Environment(\.cardTones) private var tones
 
     var body: some View {
         GeometryReader { g in
+            let t = CardStyle.tones
             Circle()
-                .fill(light ? CardStyle.tone(NSColor(white: 0, alpha: hovered ? 0.12 : 0.08), NSColor(white: 1, alpha: hovered ? 0.3 : 0.24))
-                      : hovered ? tones.buttonHover : tones.button)
-                .overlay(Circle().strokeBorder(Color.primary.opacity(light ? 0 : 0.14), lineWidth: 1))
-                .overlay(Image(systemName: symbol).font(.system(size: 15, weight: .semibold)).foregroundStyle(CardStyle.text))
-                .shadow(color: .black.opacity(0.35), radius: 4, y: 1)
+                .fill(CardStyle.color(light ? (hovered ? t.gearHover : t.gear) : (hovered ? t.plusHover : t.plus)))
+                .overlay(Circle().strokeBorder(CardStyle.color(light ? t.gearRing : t.plusRing), lineWidth: 1))
+                .overlay(Image(systemName: symbol).font(.system(size: 15, weight: .semibold)).foregroundStyle(CardStyle.color(t.glyph)))
+                .shadow(color: .black.opacity(t.buttonShadow), radius: 4, y: 1)
                 .contentShape(Circle())
                 .onHover { hovered = $0 }
                 .onTapGesture {
@@ -776,7 +730,7 @@ private struct GmailPreviewView: View {
                 Text(GmailPreview.emptyText).font(.system(size: 13)).multilineTextAlignment(.center)
                 Text("🍃").font(.system(size: 14))
             }
-            .foregroundStyle(CardStyle.body)
+            .foregroundStyle(CardStyle.muted)
             .padding(.vertical, 15.5).padding(.horizontal, 16)
             .frame(width: 240))
     }
@@ -821,7 +775,7 @@ private struct RecentPagesPreviewView: View {
     private var empty: some View {
         CardStyle.card(
             Text(site.emptyText).font(.system(size: 13)).multilineTextAlignment(.center)
-                .foregroundStyle(CardStyle.body)
+                .foregroundStyle(CardStyle.muted)
                 .padding(.vertical, 15.5).padding(.horizontal, 16)
                 .frame(width: 240))
     }
@@ -939,8 +893,7 @@ struct CalendarPreviewView: View {
     var service = "Google Calendar"
     let actions: Actions
 
-    /// Arc's cream on a dark card; amber on a light one, where cream wouldn't show.
-    static let nowColor = CardStyle.tone(NSColor(srgbRed: 1, green: 0.78, blue: 0.4, alpha: 1), NSColor(srgbRed: 1, green: 0.94, blue: 0.78, alpha: 1))
+    static let nowColor = Color(red: 1, green: 0.94, blue: 0.78)
 
     var body: some View {
         if state.signedOut { signIn } else { timeline }
@@ -951,7 +904,7 @@ struct CalendarPreviewView: View {
         CardStyle.card(
             VStack(spacing: 8) {
                 Text("Sign in to \(service) to see today's meetings here.")
-                    .font(.system(size: 13)).multilineTextAlignment(.center).foregroundStyle(CardStyle.body)
+                    .font(.system(size: 13)).multilineTextAlignment(.center).foregroundStyle(CardStyle.muted)
                 Button("Sign In", action: actions.signIn).buttonStyle(.borderedProminent).controlSize(.small)
             }
             .padding(.vertical, 14).padding(.horizontal, 16)
@@ -1010,8 +963,8 @@ struct CalendarPreviewView: View {
 
     private func nowLine(width: CGFloat) -> some View {
         HStack(spacing: 0) {
-            Circle().fill(Self.nowColor).frame(width: 6, height: 6)
-            Rectangle().fill(Self.nowColor).frame(height: 1.5)
+            Circle().fill(CardStyle.color(CardStyle.tones.now)).frame(width: 6, height: 6)
+            Rectangle().fill(CardStyle.color(CardStyle.tones.now)).frame(height: 1.5)
         }
         .padding(.leading, FavoritePreviewMetrics.eventsLeft - 3)
         .padding(.trailing, FavoritePreviewMetrics.eventsRight)
@@ -1035,19 +988,18 @@ private struct EventBlock: View {
     let join: (String) -> Void
     let open: (String) -> Void
     @State private var hovered = false
-    @Environment(\.cardTones) private var tones
 
     var body: some View {
         let past = event.end.isAtOrBefore(now)
         HStack(alignment: compact ? .center : .top, spacing: 4) {
             if compact {
                 (Text(event.title).font(.system(size: 11, weight: .semibold))
-                    + Text("  " + CalendarPreview.timeRange(event)).font(.system(size: 10)).foregroundColor(Color.primary.opacity(0.6)))
+                    + Text("  " + CalendarPreview.timeRange(event)).font(.system(size: 10)).foregroundColor(CardStyle.color(CardStyle.tones.eventTime)))
                     .lineLimit(1)
             } else {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(event.title).font(.system(size: 11, weight: .semibold)).lineLimit(1)
-                    Text(CalendarPreview.timeRange(event)).font(.system(size: 10)).foregroundStyle(Color.primary.opacity(0.6)).lineLimit(1)
+                    Text(CalendarPreview.timeRange(event)).font(.system(size: 10)).foregroundStyle(CardStyle.color(CardStyle.tones.eventTime)).lineLimit(1)
                 }
             }
             Spacer(minLength: 0)
@@ -1065,8 +1017,7 @@ private struct EventBlock: View {
         .padding(.horizontal, 5).padding(.vertical, compact ? 0 : 3)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: compact ? .leading : .topLeading)
         // Opaque, over the hour lines and the now line.
-        .background(RoundedRectangle(cornerRadius: 5, style: .continuous)
-            .fill(hovered ? tones.blockHover : tones.block))
+        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(CardStyle.color(hovered ? CardStyle.tones.eventHover : CardStyle.tones.event)))
         .opacity(past ? 0.55 : 1)
         .clipped()
         .contentShape(Rectangle())

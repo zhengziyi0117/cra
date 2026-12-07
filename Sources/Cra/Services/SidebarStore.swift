@@ -41,10 +41,6 @@ final class SidebarStore {
     }
     var settings = AppSettings() {
         didSet {
-            if oldValue.useCustomSpaceColor != settings.useCustomSpaceColor || oldValue.customSpaceColor != settings.customSpaceColor
-                || oldValue.customSpaceTheme != settings.customSpaceTheme {
-                uniformPreview = nil
-            }
             // Deliver the disable edge inline, including master-switch/replacement and same-turn off/on.
             if oldValue.askOnPage && !settings.askOnPage {
                 NotificationCenter.default.post(name: AskOnPage.disabledNotification, object: self)
@@ -548,8 +544,7 @@ final class SidebarStore {
 
     func themeDataCSS(item id: UUID, systemDark: Bool) -> String? {
         guard settings.shareThemeWithWebsites, !isIncognito(item: id),
-              let space = spaceID(ofItem: id).flatMap({ spaces[$0] }) else { return nil }
-        let theme = displayTheme(for: space)
+              let theme = spaceID(ofItem: id).flatMap({ spaces[$0]?.theme }) else { return nil }
         let dark = settings.websiteAppearance == .dark || (settings.websiteAppearance == .automatic && systemDark)
         return ":root { " + ArcThemeData.declarations(palette: ArcThemeData.palette(theme: theme, dark: dark), gradient: theme.colors) + " }"
     }
@@ -579,52 +574,6 @@ final class SidebarStore {
 
     func item(_ id: UUID) -> SidebarItem? { items[id] }
     func space(_ id: UUID) -> Space? { spaces[id] }
-
-    private var uniformPreview: (editor: UUID, theme: SpaceTheme)?
-
-    /// Left unresolved like every space's theme: `shown` and `palette` pick its half, so View ▸
-    /// Appearance reaches it too (#700), not only the desktop's appearance.
-    var uniformTheme: SpaceTheme {
-        if let uniformPreview { return uniformPreview.theme }
-        guard settings.useCustomSpaceColor else { return .arcDefault }
-        if let theme = settings.customSpaceTheme { return theme }
-        let hex = settings.customSpaceColor
-        var theme = SpaceTheme(light: SpaceThemeVariants.uniform(color: hex, systemDark: false),
-                               dark: SpaceThemeVariants.uniform(color: hex, systemDark: true))
-        theme.key = [hex]
-        return theme
-    }
-
-    func usesUniformTheme(for spaceID: UUID?) -> Bool {
-        settings.uniformSpaceColors && !isStandalone(space: spaceID)
-    }
-
-    func previewUniformTheme(_ theme: SpaceTheme, editor: UUID) {
-        uniformPreview = (editor, theme)
-    }
-
-    func endUniformThemePreview(editor: UUID, keep: Bool) {
-        guard let preview = uniformPreview, preview.editor == editor else { return }
-        uniformPreview = nil
-        guard keep else { return }
-        if preview.theme == .arcDefault {
-            settings.useCustomSpaceColor = false
-            return
-        }
-        var updated = settings
-        updated.customSpaceTheme = preview.theme
-        updated.customSpaceColor = preview.theme.key?.first ?? preview.theme.accent ?? updated.customSpaceColor
-        updated.useCustomSpaceColor = true
-        settings = updated
-    }
-
-    func displayTheme(for space: Space) -> SpaceTheme {
-        usesUniformTheme(for: space.id) ? uniformTheme : space.theme
-    }
-
-    func focusedTheme(window id: UUID? = nil) -> SpaceTheme {
-        displayTheme(for: focusedSpace(window: id))
-    }
 
     func children(of id: UUID) -> [SidebarItem] {
         (items[id]?.children ?? []).compactMap { items[$0] }
@@ -3200,7 +3149,7 @@ final class SidebarStore {
         items[favorites.id] = favorites
         items[pinned.id] = pinned
         items[today.id] = today
-        let t = theme ?? .arcDefault
+        let t = theme ?? SpaceTheme.presets[spaceOrder.count % SpaceTheme.presets.count]
         let space = Space(id: id, title: title, emoji: emoji, theme: t, favoritesContainerID: favorites.id,
                           pinnedContainerID: pinned.id, todayContainerID: today.id, createdAt: clock.now, symbol: symbol, iconImage: iconImage)
         spaces[id] = space

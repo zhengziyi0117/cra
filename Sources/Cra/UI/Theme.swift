@@ -63,42 +63,6 @@ struct SpacePalette {
     }
 }
 
-/// Opaque surfaces drawn over page content use the space gradient over its material's ground.
-struct SpaceChromeColors: Equatable {
-    let isDark: Bool
-    let gradient: [NSColor]
-    let text, secondary, outline, pill, hover: NSColor
-    /// Cards, menus and tips: a tint of the gradient (ChromeSurface), not its first stop.
-    let surface: NSColor
-    var appearance: NSAppearance? { NSAppearance(named: isDark ? .darkAqua : .aqua) }
-    /// `cra://debug` scenarios: light or dark, and the surface's hex without "#" (a scenario's comment).
-    var readout: String { "\(isDark ? "dark" : "light") fill=\(Color(nsColor: surface).hexString.dropFirst())" }
-
-    /// An opaque fill a step from the surface toward the text: a button or block on a card.
-    func raised(_ amount: CGFloat = 0.12) -> NSColor {
-        surface.blended(withFraction: amount, of: text.withAlphaComponent(1)) ?? surface
-    }
-
-    @MainActor
-    init(_ palette: SpacePalette) {
-        isDark = palette.isDark
-        let base = palette.glass ? SidebarGlass.ground(dark: palette.isDark) : palette.lightMaterial ? 0.75 : 0.2
-        let ground = NSColor(srgbRed: base, green: base, blue: base, alpha: 1)
-        gradient = SpaceBackground.stops(palette).map { stop in
-            let color = stop.color.withAlphaComponent(1)
-            return stop.color.alphaComponent == 1 ? color : ground.blended(withFraction: stop.color.alphaComponent, of: color) ?? color
-        }
-        let stops = gradient.compactMap { $0.usingColorSpace(.sRGB) }.map { RGB(Double($0.redComponent), Double($0.greenComponent), Double($0.blueComponent)) }
-        let fill = ChromeSurface.fill(stops: stops, dark: palette.isDark)
-        surface = NSColor(srgbRed: fill.r, green: fill.g, blue: fill.b, alpha: 1)
-        text = NSColor(palette.textPrimary)
-        secondary = NSColor(palette.textSecondary)
-        outline = text.withAlphaComponent(0.24)
-        pill = NSColor(palette.pillFill)
-        hover = NSColor(palette.pillHoverFill)
-    }
-}
-
 extension SpaceTheme {
     static func blend(_ a: String, _ b: String, _ t: Double) -> Color {
         let x = HexColor.components(a) ?? (0.5, 0.5, 0.5), y = HexColor.components(b) ?? (0.5, 0.5, 0.5)
@@ -246,8 +210,6 @@ final class SystemAppearance: @unchecked Sendable {
     static let shared = SystemAppearance()
     /// Written on the main thread only.
     private(set) var isDark = false
-    /// The desktop appearance, independent of Cra's website appearance override.
-    private(set) var macOSIsDark = false
     /// View ▸ Appearance set to Dark (true) or Light (false), nil on Automatic: every space's sidebar
     /// takes it, as Arc's one appearance setting does (#700).
     private(set) var forcedDark: Bool?
@@ -263,19 +225,10 @@ final class SystemAppearance: @unchecked Sendable {
     @ObservationIgnored private var observation: NSKeyValueObservation?
 
     @MainActor func start() {
-        updateDesktopAppearance()
-        DistributedNotificationCenter.default().addObserver(forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
-                                                            object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.updateDesktopAppearance() }
-        }
         update()
         observation = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
             MainActor.assumeIsolated { self?.update() }
         }
-    }
-
-    @MainActor private func updateDesktopAppearance() {
-        macOSIsDark = UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
     }
 
     @MainActor private func update() {
@@ -397,7 +350,7 @@ final class SpaceBackgroundView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     private func observe() {
-        let palette = withObservationTracking { store.focusedTheme(window: ui.windowID).palette } onChange: { [weak self] in
+        let palette = withObservationTracking { store.focusedSpace(window: ui.windowID).theme.palette } onChange: { [weak self] in
             Task { @MainActor in self?.observe() }
         }
         noise.apply(palette)
@@ -488,7 +441,7 @@ final class PagedGradientView: NSView {
 
     private func observe() {
         withObservationTracking {
-            _ = store.pagedSpaces(window: ui.windowID).map(store.displayTheme(for:))
+            _ = store.pagedSpaces(window: ui.windowID).map(\.theme)
             _ = store.focusedSpaceID(window: ui.windowID)
             _ = CraTuning.shared.gradientAlphaScale
             _ = SidebarGlassSetting.shared.isOn
@@ -527,7 +480,7 @@ final class PagedGradientView: NSView {
         guard !spaces.isEmpty else { return }
         let ids = spaces.map(\.id)
         let index = ids.firstIndex(of: store.focusedSpaceID(window: ui.windowID)) ?? 0
-        let palettes = spaces.map { store.displayTheme(for: $0).palette }
+        let palettes = spaces.map(\.theme.palette)
         let swipe = ui.spaceSwipe
         let target = Self.colors(palettes, at: Double(index) + Double(swipe))
         let moved = placed.map { $0.index != index || $0.swipe != 0 } ?? false

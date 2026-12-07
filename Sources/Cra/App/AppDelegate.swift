@@ -109,11 +109,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         // A tip takes the tones of the space its browser window is in (the sidebar may be a
         // floating panel, a child of that window).
-        ArcTooltipController.shared.theme = { [unowned self] window in
+        ArcTooltipController.shared.tones = { [unowned self] window in
             var w: NSWindow? = window
             while let x = w {
-                if let m = mainWindows.first(where: { $0.window === x }) { return m.focusedTheme }
-                if let little = littleWindows.first(where: { $0.window === x }) { return little.displayTheme }
+                // In the browser's appearance (View ▸ Appearance, or the Mac's), not the theme's: light in Light (#1100).
+                if let m = mainWindows.first(where: { $0.window === x }) {
+                    let dark = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                    return TooltipTones(theme: m.focusedSpace.theme, darkAppearance: dark)
+                }
                 w = x.parent
             }
             return nil
@@ -3157,10 +3160,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                         }
                     } ?? "-"
                     NSLog("Cra theme shown %@: space=%@ follows=%d theme=%@ shell=%@ sidebar=%@ library=%@ material=%@ seeThrough=%d vibrant=%d intensity=%.2f active=%d ground=%@",
-                          label, space.title, m.focusedTheme.followsSystem ? 1 : 0,
-                          side(m.focusedTheme.shown.isDark), side(m.shell.isDarkTheme), drawn, m.sidebarUI.libraryPage.map { "\($0)" } ?? "-", material,
+                          label, space.title, space.theme.followsSystem ? 1 : 0,
+                          side(space.theme.shown.isDark), side(m.shell.isDarkTheme), drawn, m.sidebarUI.libraryPage.map { "\($0)" } ?? "-", material,
                           m.window?.isOpaque == false && !(m.shell.vibrancy.isHidden && m.shell.backdropHost.isHidden) ? 1 : 0,
-                          m.focusedTheme.shown.vibrant ? 1 : 0, m.focusedTheme.shown.intensity, m.shell.windowActive ? 1 : 0, ground)
+                          space.theme.shown.vibrant ? 1 : 0, space.theme.shown.intensity, m.shell.windowActive ? 1 : 0, ground)
                 }
                 return
             }
@@ -4240,7 +4243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 let tabs = store.children(of: store.focusedSpace.todayContainerID).filter { $0.tab != nil }
                 guard tabs.count > 1 else { return }
                 let kind = CombineDropPreview.Kind.split(leading: c == "leading")
-                let pal = store.focusedTheme().palette
+                let pal = store.focusedSpace.theme.palette
                 let v = CombineDropPreview(kind: kind, target: tabs[0], dragged: tabs[1], depth: 0, palette: pal, favicons: favicons)
                 v.frame = NSRect(x: 10, y: content.bounds.height - 420, width: 300, height: CraMetrics.rowHeight)
                 content.addSubview(v)
@@ -5867,7 +5870,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         copy(CraVersion.line(short: info?["CFBundleShortVersionString"] as? String ?? "dev",
                              build: info?["CFBundleVersion"] as? String ?? "",
                              engine: EngineVersion.label(chromium: CraCEFRuntime.chromiumVersion(), cef: CraCEFRuntime.cefVersion())))
-        settingsController?.showToast("Cra version copied to clipboard", theme: main.focusedTheme)
+        settingsController?.showToast("Cra version copied to clipboard", colors: ShinyToast.colors(main.focusedSpace.theme))
     }
 
     private func copy(_ s: String) {

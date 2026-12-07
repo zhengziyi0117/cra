@@ -441,7 +441,7 @@ public struct SidebarDocument: Codable, Equatable {
         let fav = SidebarItem.container(.favorites(spaceID: spaceID))
         let pinned = SidebarItem.container(.pinned(spaceID: spaceID))
         let today = SidebarItem.container(.today(spaceID: spaceID))
-        let space = Space(id: spaceID, title: "Personal", emoji: "🌱", theme: .arcDefault, favoritesContainerID: fav.id,
+        let space = Space(id: spaceID, title: "Personal", emoji: "🌱", theme: SpaceTheme.presets[0], favoritesContainerID: fav.id,
                           pinnedContainerID: pinned.id, todayContainerID: today.id, createdAt: Date())
         return SidebarDocument(spaceOrder: [spaceID], spaces: [space], items: [fav, pinned, today])
     }
@@ -859,11 +859,6 @@ public struct AppSettings: Codable, Equatable {
     public var nowPlayingTint: NowPlayingTint = .arc
     /// Discussion #761, not in Arc: the now-playing player's look (NowPlayingStyle). Arc's cards by default.
     public var nowPlayingStyle: NowPlayingStyle = .arc
-    /// Show one palette across spaces while keeping each space’s saved theme.
-    public var uniformSpaceColors: Bool = true
-    public var useCustomSpaceColor: Bool = false
-    public var customSpaceColor: String = SpaceColorPresets.brand[8]
-    public var customSpaceTheme: SpaceTheme?
     /// Discussions #637, not in Arc: Cra 0.1.60's "Compact tabs" switch (SidebarDensity). Kept in step with
     /// `tabHeight` and still saved, so an older Cra reading this file keeps the rows close; this Cra reads
     /// `tabHeight` and falls back to it only for a file without one.
@@ -1252,12 +1247,6 @@ extension AppSettings {
         translucentSidebar = try c.decodeIfPresent(Bool.self, forKey: .translucentSidebar) ?? false
         nowPlayingTint = (try? c.decodeIfPresent(NowPlayingTint.self, forKey: .nowPlayingTint)) ?? .arc
         nowPlayingStyle = (try? c.decodeIfPresent(NowPlayingStyle.self, forKey: .nowPlayingStyle)) ?? .arc
-        uniformSpaceColors = try c.decodeIfPresent(Bool.self, forKey: .uniformSpaceColors) ?? true
-        useCustomSpaceColor = try c.decodeIfPresent(Bool.self, forKey: .useCustomSpaceColor) ?? false
-        if let hex = try c.decodeIfPresent(String.self, forKey: .customSpaceColor), HexColor.components(hex) != nil {
-            customSpaceColor = hex
-        }
-        customSpaceTheme = try? c.decode(SpaceTheme.self, forKey: .customSpaceTheme)
         sidebarDensity = (try? c.decodeIfPresent(SidebarDensity.self, forKey: .sidebarDensity)) ?? .arc
         // Cra 0.1.60 saved only the switch: Compact tabs on loads as a 32 pt Tab height.
         tabHeight = (try? c.decodeIfPresent(Double.self, forKey: .tabHeight)) ?? sidebarDensity.tabHeight

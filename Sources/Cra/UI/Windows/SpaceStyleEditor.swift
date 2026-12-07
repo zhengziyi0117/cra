@@ -1,34 +1,6 @@
 import AppKit
 import SwiftUI
 
-struct SpaceStyleEditor: View {
-    @Environment(SidebarStore.self) private var store
-    let spaceID: UUID?
-    let editorID: UUID
-    let privateTheme: () -> SpaceTheme
-    var onSharedChange: () -> Void = {}
-    /// ThemePadView's: the card see-through over the panel's blur (#942), and told when it turns light.
-    var blursBehind = false
-    var onLightCard: (Bool) -> Void = { _ in }
-    let onPrivateChange: (SpaceTheme) -> Void
-
-    var body: some View {
-        @Bindable var store = store
-        let shared = store.usesUniformTheme(for: spaceID)
-        ThemePadView(theme: shared ? store.uniformTheme : privateTheme(),
-                     uniformColors: store.isStandalone(space: spaceID) ? nil : $store.settings.uniformSpaceColors,
-                     blursBehind: blursBehind, onLightCard: onLightCard) { theme in
-            if shared {
-                store.previewUniformTheme(theme, editor: editorID)
-                onSharedChange()
-            } else {
-                onPrivateChange(theme)
-            }
-        }
-        .id(shared)
-    }
-}
-
 /// Arc 1.171's theme editor (SpaceStyleEditor), which Edit Theme Color… opens beside the
 /// sidebar and the New Space sheet shows inline. Measured from 2x captures of an offline Arc
 /// (1 Nov): a 355 × 503 pt card, the window behind it darkened by ~58%; a 340 pt dotted colour pad
@@ -40,8 +12,7 @@ struct SpaceStyleEditor: View {
 /// the intensity, the grain and Auto / Light / Dark, and builds the theme from them
 /// (SpaceThemeVariants): one colour is Arc's one-dot fill, two or three a gradient, and Auto
 /// always gets a light and a dark half (#155).
-private struct ThemePadView: View {
-    let uniformColors: Binding<Bool>?
+struct SpaceStyleEditor: View {
     @State private var theme: SpaceTheme
     @State private var pad: PadState
     let onChange: (SpaceTheme) -> Void
@@ -52,17 +23,18 @@ private struct ThemePadView: View {
     /// Told whether the card is light, as it opens and as the sun and moon change it, for the blur under it.
     var onLightCard: (Bool) -> Void = { _ in }
 
-    init(theme: SpaceTheme, uniformColors: Binding<Bool>?, blursBehind: Bool = false, onLightCard: @escaping (Bool) -> Void = { _ in },
+    init(theme: SpaceTheme, blursBehind: Bool = false, onLightCard: @escaping (Bool) -> Void = { _ in },
          onChange: @escaping (SpaceTheme) -> Void) {
-        self.uniformColors = uniformColors
         self.blursBehind = blursBehind
         self.onLightCard = onLightCard
         _theme = State(initialValue: theme)
-        let initialPad = PadState(theme: theme)
-        _pad = State(initialValue: initialPad)
+        // A one-colour theme stores its colour twice (a flat fill): one handle on the pad.
+        let key = theme.key ?? (theme.solid || Set(theme.colors).count == 1 ? Array(theme.colors.prefix(1)) : theme.colors)
+        _pad = State(initialValue: PadState(key: key, wheel: theme.wheel ?? SpaceColorPresets.wheel(of: key),
+                                            intensity: theme.intensity, noise: theme.noise, appearance: theme.appearance))
         // The page with the space's colour, else the one shown last (Arc: currentThemeEditorPresetPage).
         let last = UserDefaults.standard.integer(forKey: Self.pageKey)
-        _swatchPage = State(initialValue: SpaceColorPresets.page(of: initialPad.key)
+        _swatchPage = State(initialValue: SpaceColorPresets.page(of: key)
             ?? (SpaceColorPresets.pages.indices.contains(last) ? last : 0))
         self.onChange = onChange
     }
@@ -107,22 +79,7 @@ private struct ThemePadView: View {
             .frame(height: 70)
             .padding(.leading, 17)
             .padding(.trailing, 23)
-            .padding(.top, 10)
-            HStack {
-                Button("Arc Default") {
-                    theme = .arcDefault
-                    pad = PadState(theme: .arcDefault)
-                    onChange(.arcDefault)
-                }
-                .help("Restore the original Arc gradient and follow your Mac’s appearance")
-                if let uniformColors {
-                    Spacer()
-                    Toggle("Use the same color for all Spaces", isOn: uniformColors)
-                        .toggleStyle(.switch).font(.system(size: 12))
-                }
-            }
-            .controlSize(.small)
-            .padding(.horizontal, 12)
+            .padding(.top, 22)
             Spacer(minLength: 0)
         }
         .frame(width: 355, height: 503)
@@ -144,7 +101,6 @@ private struct ThemePadView: View {
         .environment(\.editorInk, lightCard ? .black : .white)
         // Opening the editor leaves the theme as it is; the first change rebuilds it from the pad.
         .onChange(of: pad) { _, p in
-            guard p != PadState(theme: theme) else { return }
             theme = SpaceThemeVariants.theme(key: p.key, intensity: p.intensity, noise: p.noise, appearance: p.appearance, wheel: p.wheel)
             onChange(theme)
         }
@@ -222,16 +178,6 @@ struct PadState: Equatable {
     var noise: Double
     /// "auto", "light" or "dark".
     var appearance: String
-
-    init(theme: SpaceTheme) {
-        // A flat fill stores its color twice, but has one handle on the pad.
-        let colors = theme.solid || Set(theme.colors).count == 1 ? Array(theme.colors.prefix(1)) : theme.colors
-        key = theme.key ?? (theme == .arcDefault ? [] : colors)
-        wheel = theme.wheel ?? SpaceColorPresets.wheel(of: key)
-        intensity = theme.intensity
-        noise = theme.noise
-        appearance = theme.appearance
-    }
 }
 
 /// The dotted pad, a colour wheel: a handle's angle (clockwise from three o'clock) is its Display P3
@@ -262,7 +208,7 @@ private struct ColorPad: View {
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 if pad.key.isEmpty {
-                    Text("Tap to pick a color")
+                    Text("Tap to pick a color for this space")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(ink.opacity(0.85))
                         .allowsHitTesting(false)

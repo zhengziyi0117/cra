@@ -66,11 +66,10 @@ extension MainWindowController {
     func showSpaceStyleEditor(space: Space, beside anchor: NSView? = nil, opener: NSView? = nil, click: NSPoint?) {
         guard let window else { return }
         if let open = window.childWindows?.first(where: { $0 is StyleEditorPanel }) { open.close() }
-        let store = self.store, id = space.id, editorID = UUID()
+        let store = self.store, id = space.id
         var lightCard: (Bool) -> Void = { _ in }
-        let editor = SpaceStyleEditor(spaceID: id, editorID: editorID, privateTheme: { store.space(id)?.theme ?? space.theme },
-                                      blursBehind: true, onLightCard: { lightCard($0) }) {
-            store.previewTheme($0, forSpace: id)
+        let editor = SpaceStyleEditor(theme: space.theme, blursBehind: true, onLightCard: { lightCard($0) }) { theme in
+            store.previewTheme(theme, forSpace: id)
         }
         // The card sits 12 pt into its 382 × 534 pt window (19 pt above the bottom), room for the shadow.
         let size = NSSize(width: 382, height: 534)
@@ -80,7 +79,6 @@ extension MainWindowController {
             ?? window.frame.minX + (shell.sidebarVisible ? shell.sidebarWidth : 0)).rounded()
         let frame = NSRect(x: x, y: window.frame.maxY - size.height, width: size.width, height: size.height)
         let panel = StyleEditorPanel(contentRect: frame, opener: opener) {
-            store.endUniformThemePreview(editor: editorID, keep: true)
             store.endThemePreview(forSpace: id, keep: true)
         }
         panel.spaceID = id
@@ -91,7 +89,7 @@ extension MainWindowController {
                 Rectangle().padding(-40)
                 card.frame(width: 355, height: 503).blendMode(.destinationOut)
             }.compositingGroup())
-        let host = NSHostingView(rootView: editor.environment(store).background(shadow)
+        let host = NSHostingView(rootView: editor.background(shadow)
             .padding(.top, inset.top).padding(.horizontal, inset.side).padding(.bottom, inset.bottom))
         host.sizingOptions = []
         // The blur is AppKit's, under the SwiftUI card: clipped by SwiftUI it drew flat, with nothing of the page in it.
@@ -124,7 +122,7 @@ extension MainWindowController {
             NewProfileDialog(spaces: profileSpaces, ticked: ticked, onCreate: { [weak self] name, ids in
                 self?.createProfile(name: name, forSpaces: ids)
                 close()
-            }, onCancel: close).environment(store)
+            }, onCancel: close)
         }
     }
 
@@ -139,7 +137,7 @@ extension MainWindowController {
             }, onCreate: { [weak self] name, ids in
                 self?.createProfile(name: name, forSpaces: ids)
                 close()
-            }, onCancel: close).environment(store)
+            }, onCancel: close)
         }
     }
 

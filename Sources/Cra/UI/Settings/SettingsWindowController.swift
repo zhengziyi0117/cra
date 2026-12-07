@@ -104,11 +104,11 @@ final class SettingsWindowController: NSWindowController {
     private let toast = ShinyToast()
 
     /// Cra's one toast, over the top right of the pane below the tabs, as a browser window shows it over the page.
-    func showToast(_ text: String, theme: SpaceTheme) {
+    func showToast(_ text: String, colors: ShinyToast.Colors) {
         guard let window, let content = window.contentView else { return }
         var pane = content.convert(content.bounds, to: nil)
         pane.size.height -= SettingsMetrics.tabBarTop + SettingsMetrics.tabBarHeight + 1
-        toast.show(text, page: pane, in: window, theme: theme)
+        toast.show(text, page: pane, in: window, colors: colors)
     }
 
     func show(_ tab: SettingsTab) { nav.show(tab) }

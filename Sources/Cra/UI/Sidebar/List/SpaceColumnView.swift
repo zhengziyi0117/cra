@@ -250,7 +250,7 @@ final class SpaceHeaderView: NSView, NSTextFieldDelegate {
             symbol.image = SpaceIconImage.glyph(for: space, points: 13)
             title.stringValue = space.title
             blank = space.standaloneWindowID != nil
-            colors = SidebarColors(store.displayTheme(for: space).palette)
+            colors = SidebarColors(space.theme.palette)
             collapsed = store.isPinnedCollapsed(spaceID)
             hide = store.hidesSpaceHeader(spaceID)
         } onChange: { [weak self] in
@@ -1009,8 +1009,7 @@ final class FavoritesGridView: NSView {
             // A row's drag in this window starts or ends: the card takes or drops its drag look.
             draggingID = ui.draggingID
             guard let space = store.space(spaceID) else { return }
-            let spacePalette = store.displayTheme(for: space).palette
-            palette = spacePalette
+            palette = space.theme.palette
             // Arc (4 Nov): with the URL field in the sidebar, the pins leave it for this grid.
             if !store.settings.showToolbar, !store.isIncognito(space: spaceID) {
                 let ext = ExtensionStore.shared
@@ -1059,7 +1058,7 @@ final class FavoritesGridView: NSView {
                 let open = panes.first { store.isSelected($0.id, inSpace: spaceID, window: ui.windowID) }?.id
                 let peek = panes.lazy.compactMap { self.ui.peekBadges[$0.id] }.first.map { badge -> FavoriteTileModel.Peek in
                     let icon = favicons.image(forKey: badge.iconKey)
-                    return .init(icon: icon, flip: icon != nil && favicons.glyphIsDark(forKey: badge.iconKey) == spacePalette.isDark)
+                    return .init(icon: icon, flip: icon != nil && favicons.glyphIsDark(forKey: badge.iconKey) == space.theme.palette.isDark)
                 }
                 let title = item.isSplit && item.title == nil ? panes.map(\.displayTitle).joined(separator: " | ") : item.displayTitle
                 models.append((item.id, FavoriteTileModel(title: title, cells: cells, vertical: item.split?.orientation == .vertical,
@@ -2221,7 +2220,7 @@ final class FavoriteTileView: NSView, ArcTooltipTarget, NSDraggingSource {
     private func calendarChanged() {
         guard liveCalendarURL != nil else { return }
         refresh()
-        MeetingReminder.shared.update(tile: self, colors: grid?.store.chromeColors(ofItem: itemID), favorite: liveCalendarURL, events: calendarEvents,
+        MeetingReminder.shared.update(tile: self, favorite: liveCalendarURL, events: calendarEvents,
                                       timing: grid?.store.settings.calendarMeetingLink ?? .twoMinutes) { [weak grid] in grid?.actions.openURL($0) }
     }
 
