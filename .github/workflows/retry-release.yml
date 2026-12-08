@@ -1,0 +1,43 @@
+name: Retry unplaced release builds
+
+# GitHub's arm64 queue sometimes cancels the Release build before any runner takes it
+# ("The job was not acquired by Runner"). Rerun it then, up to six times; a build that ran
+# and failed stays failed. Run it by hand with a run id to resume a run that gave up.
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Release run id
+        required: true
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.run_attempt == 1 && github.event.workflow_run.conclusion != 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ inputs.run_id || github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5 6; do
+            unplaced=false
+            for job in $(gh api "repos/$REPO/actions/runs/$RUN/jobs" --jq '.jobs[] | select(.conclusion == "cancelled") | .id'); do
+              gh api "repos/$REPO/check-runs/$job/annotations" --jq '.[].message' | grep -q 'not acquired by Runner' && unplaced=true
+            done
+            $unplaced || { echo "Run $RUN needs no retry."; exit 0; }
+            echo "Retry $attempt: no runner took run $RUN; rerunning it."
+            gh run rerun "$RUN" --repo "$REPO"
+            sleep 30
+            gh run watch "$RUN" --repo "$REPO" --interval 60 > /dev/null || true
+          done
+          echo "Run $RUN still has no runner after six retries." >> "$GITHUB_STEP_SUMMARY"
+          exit 1
