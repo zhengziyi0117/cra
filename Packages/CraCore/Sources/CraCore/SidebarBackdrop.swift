@@ -121,10 +121,42 @@ public struct SidebarBackdrop: Equatable, Sendable {
     /// Arc's sidebar keeps the desktop tint through a ⌃← / ⌃→ round trip (probe, 5 Nov 2026). Cra's own rule
     /// dropped to the flat fill there and stepped back about 5 frames after the slide had landed. The rule
     /// above still counts on its own, because AppKit's answer doesn't know about Cra's child page windows.
+    ///
+    /// An extension's popup holding the keys over the window makes it inactive, as Arc's own window is under its
+    /// popup's (giladgd's recording, #2130): Arc's popup is a window of its own that takes key and main, so the window
+    /// under it goes to its flat inactive fill until the popup closes. Cra's popup is a child of the window, so it
+    /// counted as the window and the sidebar stayed see-through, and AppKit's own answer still says active.
     public static func windowActive(
-        appActive: Bool, miniaturized: Bool, holdsKeyOrMain: Bool, activeAppearance: Bool = false
+        appActive: Bool, miniaturized: Bool, holdsKeyOrMain: Bool, activeAppearance: Bool = false,
+        extensionPopupHoldsKeys: Bool = false
     ) -> Bool {
-        !miniaturized && (appActive && holdsKeyOrMain || activeAppearance)
+        !miniaturized && !extensionPopupHoldsKeys && (appActive && holdsKeyOrMain || activeAppearance)
+    }
+
+    /// Whether the floating sidebar's panel lays its theme over the dark material. A theme drawn over the material (one
+    /// colour, a gradient made in the editor, the translucent sidebar) takes the material the docked sidebar takes:
+    /// light on Light, dark on Dark, whatever the colour (`lightMaterial`, #455). The panel judged by the colour
+    /// alone, so the editor's sun and moon changed the docked sidebar but never the floating one (GitHub #1144). Any
+    /// other theme is opaque or vibrant over a material picked by its own darkness, as before.
+    public static func floatingMaterialDark(paletteDark: Bool, overMaterial: Bool, lightMaterial: Bool) -> Bool {
+        overMaterial ? !lightMaterial : paletteDark
+    }
+
+    /// The ground under the floating sidebar's theme where the docked sidebar lays it on Arc's macOS Dark grey: a
+    /// one-colour space or a gradient whose colours read dark, on macOS Dark, over the dark material (#876). The panel
+    /// takes the docked sidebar's own backdrop there, a flat 25 or 27.5 while the window is inactive and Arc's 35 + 0.35
+    /// · backdrop while it is active. It drew those themes over the dark material, kept active, under 15 % white, about
+    /// 72 under the colour: #1A1A1A at full intensity read 38 inactive and 39 active over a dark page on the reporter's
+    /// Mac, where Arc's floating sidebar reads 28 and 29–33 (ikoshura, #1304). nil keeps the panel's own material: other
+    /// themes, the light material, macOS Light, Reduce transparency and the translucent sidebar.
+    public static func floatingGround(
+        solid: Bool, glass: Bool, active: Bool, reduceTransparency: Bool, lightMaterial: Bool,
+        darkGradient: Bool, oneColour: Bool, macOSDark: Bool
+    ) -> SidebarBackdrop? {
+        guard solid, !glass, !reduceTransparency, !lightMaterial, macOSDark, oneColour || darkGradient else { return nil }
+        let unused = Vibrant(dim: 1, liftTop: 0, liftBottom: 0, dimInactive: 1, liftInactive: 0)
+        return resolve(solid: true, active: active, fullscreen: false, reduceTransparency: false, tintAvailable: false,
+                       vibrant: unused, darkGradient: darkGradient, oneColour: oneColour, macOSDark: true)
     }
 
     /// The white lift over the floating sidebar's material (dark hudWindow), light themes. Under
@@ -132,6 +164,43 @@ public struct SidebarBackdrop: Equatable, Sendable {
     /// under the space colour (GitHub #156: 156/64/72 at #F25E6B 0.8), so the lift goes.
     public static func floatingLift(dark: Bool, reduceTransparency: Bool, lift: Double) -> Double {
         dark ? 0.15 : reduceTransparency ? 0 : lift
+    }
+
+    /// The white line just inside the floating sidebar's rounded edge (GitHub #1219). Arc's dark floating sidebar
+    /// draws one, 1 pt, measured at #696773 over a white page and #5d5864 over black: white at about 30 %. Without
+    /// it Cra's dark panel ran into the page with no outline. Arc's light one isn't measured, so light draws none.
+    /// GitHub #1277: some people find the line distracting, so it can be turned off in Settings.
+    public static func floatingEdgeAlpha(dark: Bool, enabled: Bool = true) -> Double {
+        enabled ? (dark ? 0.30 : 0) : 0
+    }
+
+    /// The width of that line, in points.
+    public static let floatingEdgeWidth: Double = 1
+
+    /// The opaque dark base under the floating sidebar's live capture of the page (PR #1608): a panel coming out can
+    /// reach the screen before its capture has drawn, and the page's text showed through it sharp. Only while it comes
+    /// out (`settled` false): kept on once out, it hid the capture's blurred page for good, so the panel was flat grey
+    /// over any page where Arc's is tinted by it (#1689: 1E1E1D over a red page where the capture alone reads 33201E).
+    public static func floatingGroundBase(live: Bool, settled: Bool) -> Double {
+        live && !settled ? 1 : 0
+    }
+
+    /// How long the base stays from the start of a reveal, and how long it then takes to fade (#1689). On macOS 26 the
+    /// capture has drawn by the reveal's first frame (the spring starts 0.025 s in); the hold leaves a frame more for a
+    /// slower capture. Arc's panel slides in already tinted by the page, never opaque: held until the panel was out and
+    /// for 0.5 s after (1.0.1), the base showed a flat grey panel (25, 25, 25 over a yellow page) on every reveal, which
+    /// took the page's tint about half a second later. Now it's gone 0.12 s in, while the panel still slides.
+    public static let floatingGroundBaseHold: Double = 0.04
+    public static let floatingGroundBaseFade: Double = 0.08
+
+    /// The floating sidebar has a solid base unless the user enables glass and macOS allows it.
+    /// In glass mode the tinted floor limits bleed-through if the material briefly loses its capture.
+    public static func floatingCover(dark: Bool, glass: Bool, reduced: Bool, lift: Double) -> (white: Double, alpha: Double) {
+        let coverage = glass && !reduced ? 0.48 : 1
+        let ground = dark ? 0.20 : 0.72
+        let base = coverage * (1 - lift)
+        let alpha = base + lift
+        return ((ground * base + lift) / alpha, alpha)
     }
 
     /// One cra.log line per change, so a report of a sharp or off-colour sidebar can be matched to

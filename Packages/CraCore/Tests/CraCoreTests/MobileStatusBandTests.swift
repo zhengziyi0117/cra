@@ -3,6 +3,16 @@ import Testing
 
 /// The band behind the status bar over a page (#657).
 struct MobileStatusBandTests {
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1617"))
+    func theSummaryKeepsTheAppsOwnStatusBarText() {
+        for fill in ["#FFFFFF", "#000000", nil] {
+            #expect(MobileStatusBand.lightText(drawerFromBar: false, pageBehind: true, fill: fill,
+                                               summaryShown: true) == nil)
+        }
+        #expect(MobileStatusBand.lightText(drawerFromBar: true, pageBehind: true, fill: "#FFFFFF",
+                                           summaryShown: true) == nil)
+    }
+
     /// An incognito tab's band is the incognito bar's dark whatever the page, so its white status bar text and its
     /// "Incognito" read on it.
     @Test func anIncognitoTabsBandIsTheIncognitoBarsDark() {
@@ -31,6 +41,20 @@ struct MobileStatusBandTests {
         #expect(!MobileStatusBand.shown(hasPage: true, switching: true))
     }
 
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1619"))
+    func theBandTakesTheBrowseLoadersColour() {
+        let light = MobileStatusBand.fill(themeColor: "#000000", underPage: "#000000", over: "#FFFFFF")
+        let dark = MobileStatusBand.fill(themeColor: "#FFFFFF", underPage: "#FFFFFF", over: "#16151C")
+        #expect(light == "#FFFFFF")
+        #expect(dark == "#16151C")
+        #expect(light.map(MobileStatusBand.lightContent(fill:)) == false)
+        #expect(dark.map(MobileStatusBand.lightContent(fill:)) == true)
+        #expect(MobileStatusBand.fill(themeColor: "#000000", underPage: "#000000", incognito: true, over: "#FFFFFF")
+                == MobileStatusBand.incognitoFill)
+        #expect(MobileStatusBand.fill(themeColor: "#000000", underPage: "#FFFFFF", over: nil) == "#000000")
+        #expect(MobileStatusBand.fill(themeColor: nil, underPage: "#FFFFFF", over: nil) == "#FFFFFF")
+    }
+
     /// A tab's band in the row or a swipe: its page's colour once it has loaded, its picture's
     /// top before then, and whichever there is when the other is missing.
     @Test func aTabsBandComesFromItsPageOnceLoaded() {
@@ -46,5 +70,19 @@ struct MobileStatusBandTests {
     @Test func noBandOverAPageStillDrawingUnderItsCover() {
         #expect(!MobileStatusBand.shown(hasPage: true, switching: false, covered: true))
         #expect(MobileStatusBand.shown(hasPage: true, switching: false, covered: false))
+    }
+
+    /// The new tab drawer grown out of the bar pushes the page back onto black: white text over it, even over a
+    /// light page. On the home screen there is no page behind the drawer, only the light (or dark) home: the text
+    /// is the app's own, not white on the light first-run home.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1189"))
+    func theDrawerOverTheHomeScreenKeepsTheAppsOwnStatusBarText() {
+        #expect(MobileStatusBand.lightText(drawerFromBar: true, pageBehind: true, fill: "#FFFFFF") == true)
+        #expect(MobileStatusBand.lightText(drawerFromBar: true, pageBehind: true, fill: nil) == true)
+        #expect(MobileStatusBand.lightText(drawerFromBar: true, pageBehind: false, fill: nil) == nil,
+                "the first-run home: no page pushed back, the app's own text")
+        #expect(MobileStatusBand.lightText(drawerFromBar: false, pageBehind: false, fill: nil) == nil)
+        #expect(MobileStatusBand.lightText(drawerFromBar: false, pageBehind: true, fill: "#FFFFFF") == false)
+        #expect(MobileStatusBand.lightText(drawerFromBar: false, pageBehind: true, fill: "#1C1C1E") == true)
     }
 }

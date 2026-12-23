@@ -95,10 +95,11 @@ session permissions and the provider API are documented in [Live folder plugins]
   navigated away from its PR stays in the folder; returning to an excluded PR removes it on the next
   refresh. A PR closed on GitHub was observed with a **Closed** subtitle and remained for at least a
   couple of minutes; its exact retention is still unknown. Cra keeps its existing closed-request delay.
-- Fetch: `+[CraCEFRuntime fetchPluginURL:headers:profilePath:completion:]`, a browser-side `CefURLRequest` on the
-  space's profile, so it carries that profile's cookies. The GitHub plugin runs one search per enabled
-  filter: `/pulls?q=…` with the JSON headers first, `/search?type=pullrequests` when that gives nothing it
-  can read. The reader accepts GitHub's JSON routes, embedded React data and the classic list.
+- Fetch: `+[CraEngineRuntime fetchPluginURL:headers:profilePath:completion:]`, a browser-side `SimpleURLLoader` on
+  the space's profile (`engine/chromium/cra/fetch.mm`), so it carries that profile's cookies. The GitHub
+  plugin runs one search per enabled filter: `/pulls?q=…` with the JSON headers first,
+  `/search?type=pullrequests` when that gives nothing it can read. The reader accepts GitHub's JSON
+  routes, embedded React data and the classic list.
   Whatever the answer carries, only open pull requests (drafts too) become items: a merged or closed
   one (`state`, `merged`, `mergedAt`, `closed`, or the classic list's merge/closed icon) is left out, so a
   pull request merged since the last refresh leaves after the 120 s grace (#523).
@@ -145,6 +146,11 @@ session permissions and the provider API are documented in [Live folder plugins]
   layout's `sso.sso_organizations[].login` (what Arc reads) and the search JSON in `protected_org_logins`. The
   plugin read only those two keys from the JSON answers, so a folder with pull requests from elsewhere showed
   no key (#521). It now reads the `/pulls` page once per refresh when no answer named them.
+- Single Sign-On switch (#1279, 6 Dec 2026): Arc 1.17x's binary has `githubLiveFolderSSOPreferences`,
+  `requireSSO` and `toggleSSO` beside the menu strings "Single Sign-On", "Required" and "SSO ensures all of
+  your organizations' PRs appear". Cra's **Pull Requests ▸ Single Sign-On ▸ Required** is per folder
+  (`settings.signInRequired`), ticked by default, and shown while an organisation waits for SSO or while
+  it's unticked. Unticked, the folder reads what it can without the key, the SSO rows or the pulls-page read.
 
 ## GitLab live folders (Cra only; contributed by STRENCH0, #223)
 
@@ -156,7 +162,7 @@ GitLab as the source: the same folder row, menus, dialogs, refresh schedule and 
 - GitLab… asks for the instance in Arc's text-input dialog; empty means `https://gitlab.com`. Self-managed
   addresses keep their port and subpath (`GitLabLiveClient.serverURL`). One folder per instance per space,
   named "Merge Requests" (Arc's GitHub one is "Pull Requests").
-- Requests go through `+[CraCEFRuntime fetchURL:…]` on the space's profile, like GitHub's: GitLab takes its
+- Requests go through `+[CraEngineRuntime fetchURL:…]` on the space's profile, like GitHub's: GitLab takes its
   session cookie on `GET /api/v4`, so no token. `/api/v4/user` for the user id, then one paged
   `/api/v4/merge_requests?state=opened` per filter: `scope=created_by_me` (My Merge Requests),
   `scope=all&reviewer_id=<id>` (Review Requests), `scope=assigned_to_me` (Assigned to Me). All three on by

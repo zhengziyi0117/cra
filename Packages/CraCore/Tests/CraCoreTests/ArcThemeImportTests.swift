@@ -37,10 +37,13 @@ struct ArcThemeImportTests {
         #expect(!theme.vibrant, "Arc draws a solid colour the same with or without vibrancy")
     }
 
-    /// Fitted to Arc's rendering in 0.1.23; a change here changes how imported spaces look.
-    @Test func vibrantLightGradient() throws {
+    /// Fitted to Arc's rendering in 0.1.23; a change here changes how imported spaces look. This space has three
+    /// colours: until #1581 its salmon overlay was baked into the second stop (#FBC67D); now the base keeps its own
+    /// two stops and the overlay comes over as the third colour, drawn over them from the top down as Arc does.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1581"))
+    func vibrantLightGradient() throws {
         let theme = try #require(Self.theme("gradientVibrantLight"))
-        #expect(theme == SpaceTheme(colors: ["#F1E58A", "#FBC67D"], intensity: 0.25217215013901756, noise: 0.35,
+        #expect(theme == SpaceTheme(colors: ["#F1E58A", "#E5E579", "#FF9185"], intensity: 0.25217215013901756, noise: 0.35,
                                     appearance: "light", vibrant: true, accent: "#F8D558"))
     }
 
@@ -138,7 +141,7 @@ struct ArcThemeImportTests {
         let theme = try #require(Self.theme(name) { v in
             Self.gradient(&v) { g in g["baseColors"] = [(g["baseColors"] as! [[String: Any]])[0]] }
         })
-        #expect(theme.colors.count == 2 && theme.accent == full.accent, "the first base colour stays the accent")
+        #expect(SpaceGradient.layers(theme.colors).base.count == 2 && theme.accent == full.accent, "the first base colour stays the accent")
     }
 
     /// Only a vibrant light theme gets the over-the-desktop fit; the same gradient opaque keeps its stops.
@@ -154,6 +157,74 @@ struct ArcThemeImportTests {
         let vibrant = try #require(Self.theme("gradientAppearanceBasedDark") { $0["isVibrant"] = true })
         #expect(vibrant.vibrant && vibrant.colors != opaque.colors && vibrant.intensity != 1)
     }
+
+    /// Out-of-gamut Display P3 channels (`< -0.002` or `> 1.002`) populate `extendedColors` and stay
+    /// outside `[0, 1]` through signed Oklab mixing in `SpaceGradient`.
+    @Test func extendedSRGBChannelsSurviveImportAndOklabMixing() throws {
+        let wideGrad = try #require(Self.theme("gradientAppearanceBasedDark") { v in
+            v["isVibrant"] = true
+            Self.gradient(&v) { g in
+                g["baseColors"] = [
+                    ["red": 1.08, "green": -0.06, "blue": 0.12, "alpha": 1.0],
+                    ["red": 0.92, "green": -0.08, "blue": 0.35, "alpha": 1.0],
+                ]
+            }
+        })
+        let ext = try #require(wideGrad.extendedColors)
+        #expect(ext.count == 2)
+        #expect(ext[0] == [1.08, -0.06, 0.12])
+        #expect(ext[1] == [0.92, -0.08, 0.35])
+
+        let wideSolid = try #require(Self.theme("solidBlueDark") { v in
+            var style = v["style"] as! [String: Any], color = style["color"] as! [String: Any], c0 = color["_0"] as! [String: Any]
+            var single = c0["blendedSingleColor"] as! [String: Any], s = single["_0"] as! [String: Any]
+            s["color"] = ["red": 1.09, "green": -0.05, "blue": 0.2, "alpha": 1.0]
+            single["_0"] = s; c0["blendedSingleColor"] = single; color["_0"] = c0; style["color"] = color; v["style"] = style
+        })
+        #expect(wideSolid.extendedColors == [[1.09, -0.05, 0.2], [1.09, -0.05, 0.2]])
+
+        let a = SpaceGradient.RGBA(r: ext[0][0], g: ext[0][1], b: ext[0][2])
+        let b = SpaceGradient.RGBA(r: ext[1][0], g: ext[1][1], b: ext[1][2])
+        let mid = SpaceGradient.mix(a, b, 0.5)
+        #expect(!mid.r.isNaN && !mid.g.isNaN && !mid.b.isNaN)
+        #expect(mid.r > 1.0 || mid.g < 0.0, "signed Oklab preserves wide-gamut channels without clamping")
+        #expect(mid.g < 0.0)
+    }
+
+    /// Vibrant dark Arc imports with `translucencyStyle: "light"` carry `lightTranslucency` so they draw over
+    /// `solidActive` / `solidInactive` on macOS Dark, while non-vibrant dark solid imports (`#876`) stay nil.
+    @Test func lightTranslucencyPreservedOnlyOnVibrantDarkLightStyle() throws {
+        let nonVibrantSolid = try #require(Self.theme("solidBlueDark"))
+        #expect(nonVibrantSolid.solid && nonVibrantSolid.lightTranslucency == nil)
+
+        let vibrantSolid = try #require(Self.theme("solidBlueDark") { $0["isVibrant"] = true })
+        #expect(vibrantSolid.solid && vibrantSolid.lightTranslucency == true)
+
+        let darkStyleSolid = try #require(Self.theme("solidBlueDark") { v in
+            v["isVibrant"] = true
+            var style = v["style"] as! [String: Any], color = style["color"] as! [String: Any], c0 = color["_0"] as! [String: Any]
+            var single = c0["blendedSingleColor"] as! [String: Any], s = single["_0"] as! [String: Any]
+            s["translucencyStyle"] = "dark"
+            single["_0"] = s; c0["blendedSingleColor"] = single; color["_0"] = c0; style["color"] = color; v["style"] = style
+        })
+        #expect(darkStyleSolid.solid && darkStyleSolid.lightTranslucency == nil)
+
+        var lightGrad = try #require(Self.theme("gradientAppearanceBasedDark") { v in
+            v["isVibrant"] = true
+            Self.gradient(&v) { $0["translucencyStyle"] = "light" }
+        })
+        #expect(lightGrad.lightTranslucency == true)
+        lightGrad.key = lightGrad.colors
+        #expect(!lightGrad.drawnOverDarkGradientMaterial)
+
+        var darkGrad = try #require(Self.theme("gradientAppearanceBasedDark") { v in
+            v["isVibrant"] = true
+            Self.gradient(&v) { $0["translucencyStyle"] = "dark" }
+        })
+        #expect(darkGrad.lightTranslucency == nil)
+        darkGrad.key = darkGrad.colors
+        #expect(darkGrad.drawnOverDarkGradientMaterial)
+    }
 }
 
 struct SpaceThemeTests {
@@ -164,9 +235,76 @@ struct SpaceThemeTests {
     }
 
     @Test func roundTrips() throws {
-        let theme = SpaceTheme(colors: ["#2861B3", "#2861B3"], intensity: 0.5, noise: 0, appearance: "light",
+        var theme = SpaceTheme(colors: ["#2861B3", "#2861B3"], intensity: 0.5, noise: 0, appearance: "light",
                                vibrant: true, accent: "#2861B3", solid: true)
         #expect(try JSONDecoder().decode(SpaceTheme.self, from: JSONEncoder().encode(theme)) == theme)
+        theme.extendedColors = [[1.08, -0.05, 0.2], [1.08, -0.05, 0.2]]
+        theme.lightTranslucency = true
+        #expect(try JSONDecoder().decode(SpaceTheme.self, from: JSONEncoder().encode(theme)) == theme)
+    }
+
+    @Test func editingColorsClearsExtendedColors() throws {
+        var imported = try #require(ArcThemeImportTests.theme("solidBlueDark") { v in
+            v["isVibrant"] = true
+            var style = v["style"] as! [String: Any], color = style["color"] as! [String: Any], c0 = color["_0"] as! [String: Any]
+            var single = c0["blendedSingleColor"] as! [String: Any], s = single["_0"] as! [String: Any]
+            s["color"] = ["red": 1.09, "green": -0.05, "blue": 0.2, "alpha": 1.0]
+            single["_0"] = s; c0["blendedSingleColor"] = single; color["_0"] = c0; style["color"] = color; v["style"] = style
+        })
+        #expect(imported.extendedColors == [[1.09, -0.05, 0.2], [1.09, -0.05, 0.2]])
+        #expect(imported.lightTranslucency == true)
+
+        // Changing colors drops extendedColors and lightTranslucency so edits are never shadowed by old imported metadata.
+        imported.colors = ["#112233", "#445566"]
+        #expect(imported.extendedColors == nil && imported.lightTranslucency == nil)
+        let saved = try JSONDecoder().decode(SpaceTheme.self, from: JSONEncoder().encode(imported))
+        #expect(saved.extendedColors == nil && saved.lightTranslucency == nil && saved.colors == ["#112233", "#445566"])
+
+        // Editing an Auto theme's dark half clears that half's extendedColors and lightTranslucency too.
+        var auto = SpaceTheme(light: imported, dark: SpaceTheme(colors: ["#FF0033", "#FF0033"], intensity: 0.9, noise: 0.1, appearance: "dark"))
+        auto.dark?.extendedColors = [[1.09, -0.05, 0.2], [1.09, -0.05, 0.2]]
+        auto.dark?.lightTranslucency = true
+        auto.dark?.colors = ["#223344", "#223344"]
+        #expect(auto.dark?.extendedColors == nil && auto.dark?.lightTranslucency == nil)
+        #expect(auto.resolved(systemDark: true).extendedColors == nil && auto.resolved(systemDark: true).lightTranslucency == nil)
+        #expect(auto.resolved(systemDark: true).colors == ["#223344", "#223344"])
+    }
+
+    @Test func editorSliderAndTextureEditsPreserveImportedMetadata() throws {
+        let imported = try #require(ArcThemeImportTests.theme("solidBlueDark") { v in
+            v["isVibrant"] = true
+            var style = v["style"] as! [String: Any], color = style["color"] as! [String: Any], c0 = color["_0"] as! [String: Any]
+            var single = c0["blendedSingleColor"] as! [String: Any], s = single["_0"] as! [String: Any]
+            s["color"] = ["red": 0.1326, "green": 0.1354, "blue": -0.0207, "alpha": 1.0]
+            single["_0"] = s; c0["blendedSingleColor"] = single; color["_0"] = c0; style["color"] = color; v["style"] = style
+        })
+        let key = ["#222300"]
+
+        let grainEdited = SpaceThemeVariants.edited(from: imported, previousKey: key, previousAppearance: "dark",
+                                                    previousWheel: .analogous, key: key, intensity: 0.68, noise: 0.8,
+                                                    appearance: "dark", wheel: .analogous, texture: .sand)
+        #expect(grainEdited.extendedColors == imported.extendedColors)
+        #expect(grainEdited.lightTranslucency == true)
+        #expect(grainEdited.noise == 0.8 && grainEdited.texture == .sand)
+
+        let colorEdited = SpaceThemeVariants.edited(from: imported, previousKey: key, previousAppearance: "dark",
+                                                    previousWheel: .analogous, key: ["#334455"], intensity: 0.68, noise: 0.8,
+                                                    appearance: "dark", wheel: .analogous, texture: .grain)
+        #expect(colorEdited.extendedColors == nil && colorEdited.lightTranslucency == nil)
+
+        let appearanceEdited = SpaceThemeVariants.edited(from: imported, previousKey: key, previousAppearance: "dark",
+                                                         previousWheel: .analogous, key: key, intensity: 0.68, noise: 0.8,
+                                                         appearance: "light", wheel: .analogous, texture: .grain)
+        #expect(appearanceEdited.extendedColors == nil && appearanceEdited.lightTranslucency == nil)
+
+        var auto = SpaceTheme(light: imported, dark: imported)
+        auto.dark?.extendedColors = [[0.1326, 0.1354, -0.0207], [0.1326, 0.1354, -0.0207]]
+        auto.dark?.lightTranslucency = true
+        let autoGrain = SpaceThemeVariants.edited(from: auto, previousKey: key, previousAppearance: "auto",
+                                                  previousWheel: .analogous, key: key, intensity: 0.7, noise: 0.5,
+                                                  appearance: "auto", wheel: .analogous, texture: .grain)
+        #expect(autoGrain.extendedColors == auto.extendedColors && autoGrain.lightTranslucency == true)
+        #expect(autoGrain.dark?.extendedColors == auto.dark?.extendedColors && autoGrain.dark?.lightTranslucency == true)
     }
 
     /// A theme that says its appearance keeps it, whatever its colours.
@@ -233,7 +371,9 @@ struct SpaceThemeAppearanceTests {
         let saved = try JSONDecoder().decode(SpaceTheme.self, from: JSONEncoder().encode(theme))
         #expect(saved == theme)
         let light = saved.resolved(systemDark: false), dark = saved.resolved(systemDark: true)
-        #expect(!light.isDark && light.appearance == "light" && light.usesLightMaterial(systemDark: false))
+        // The light half is the editor's Light over the light material, the colours as they are (#677's light side).
+        #expect(light.appearance == "light" && light.usesLightMaterial(systemDark: false))
+        #expect(light == SpaceThemeVariants.theme(key: key, intensity: 0.5, noise: 0.2, appearance: "light"))
         #expect(dark.appearance == "dark" && !dark.usesLightMaterial(systemDark: true))
         #expect(dark == SpaceThemeVariants.theme(key: key, intensity: 0.5, noise: 0.2, appearance: "dark"))
     }
@@ -258,6 +398,44 @@ struct SpaceThemeAppearanceTests {
         edited.dark?.intensity = 0.9
         #expect(SpaceThemeVariants.upgradedDarkHalf(edited) == nil)
         #expect(SpaceThemeVariants.upgradedDarkHalf(SpaceThemeVariants.theme(key: key, intensity: 0.6, noise: 0.1, appearance: "dark")) == nil)
+    }
+
+    /// Auto on a light Mac is the editor's Light (its sun): the pad's colours as they are over the light material, as
+    /// Arc on Automatic draws a picked colour (saved as itself, the appearance changing only the material under it), and
+    /// as Auto's dark half is the editor's Dark since #677. A colour that read dark was lifted to HSL lightness 0.9
+    /// before, so purple, green and olive on Auto came out a pale lavender grey on a light Mac while the sun showed
+    /// them (#677, 0.1.63).
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/677"), arguments: SpaceColorPresets.pages.flatMap(\.swatches))
+    func autoOnALightMacIsTheEditorsLight(swatch: [String]) {
+        let auto = SpaceThemeVariants.theme(key: swatch, intensity: 0.5, noise: 0.2, appearance: "auto")
+        let light = SpaceThemeVariants.theme(key: swatch, intensity: 0.5, noise: 0.2, appearance: "light")
+        #expect(auto.followsSystem)
+        #expect(auto.resolved(systemDark: false) == light)
+        #expect(auto.resolved(systemDark: false).isDark == light.isDark)
+    }
+
+    /// An Auto space saved with the lifted light half gets today's (the pad's colours as they are) when it loads, so it
+    /// looks as the sun shows it without being edited again; its dark half, an Arc import's halves, a light half edited
+    /// since, and Light or Dark themes are left as they are (#677).
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/677"))
+    func autoSpacesSavedWithTheLiftedLightHalfKeepTheirColours() throws {
+        let key = ["#5B3F8C", "#2F6B3A", "#6B6B2A"]
+        let old = SpaceThemeVariants.liftedHalf(key: key, intensity: 0.6, noise: 0.1)
+        var saved = SpaceThemeVariants.theme(key: key, intensity: 0.6, noise: 0.1, appearance: "auto")
+        let dark = saved.dark
+        saved.colors = old.colors; saved.accent = old.accent; saved.vibrant = old.vibrant; saved.solid = old.solid
+        #expect(!saved.resolved(systemDark: false).isDark, "the old half was a pale lift")
+        let upgraded = try #require(SpaceThemeVariants.upgradedLightHalf(saved))
+        #expect(upgraded.resolved(systemDark: false) == SpaceThemeVariants.theme(key: key, intensity: 0.6, noise: 0.1, appearance: "light"))
+        #expect(upgraded.dark == dark, "the dark half stays")
+        #expect(SpaceThemeVariants.upgradedLightHalf(upgraded) == nil, "once only")
+        #expect(SpaceThemeVariants.upgradedLightHalf(SpaceTheme(light: Self.light, dark: Self.dark)) == nil)
+        var edited = saved
+        edited.colors[0] = "#EEE8F6"
+        #expect(SpaceThemeVariants.upgradedLightHalf(edited) == nil)
+        #expect(SpaceThemeVariants.upgradedLightHalf(SpaceThemeVariants.theme(key: key, intensity: 0.6, noise: 0.1, appearance: "light")) == nil)
+        // A light pad colour was never lifted: nothing to upgrade.
+        #expect(SpaceThemeVariants.upgradedLightHalf(SpaceThemeVariants.theme(key: ["#F2C4CE", "#9DC3E6"], intensity: 0.6, noise: 0.1, appearance: "auto")) == nil)
     }
 
     /// Light and Dark keep one look whatever macOS shows, for every swatch (#155).
@@ -294,10 +472,6 @@ struct SpaceThemeAppearanceTests {
     /// Light as itself); the dark half is the pad's colour too, over the dark material, as Arc keeps a picked
     /// colour while macOS is dark (#677; it darkened toward Arc's default dark half, #01021F, before).
     @Test func editorHalves() throws {
-        func close(_ a: String?, _ b: String) -> Bool {
-            guard let a, let x = HexColor.components(a), let y = HexColor.components(b) else { return false }
-            return max(abs(x.r - y.r), abs(x.g - y.g), abs(x.b - y.b)) * 255 <= 6
-        }
         let theme = SpaceThemeVariants.theme(key: ["#8389FF", "#FF83C8"], intensity: 0.5, noise: 0, appearance: "auto")
         #expect(theme.followsSystem && theme.key == ["#8389FF", "#FF83C8"])
         let light = theme.resolved(systemDark: false), dark = theme.resolved(systemDark: true)
@@ -315,9 +489,10 @@ struct SpaceThemeAppearanceTests {
         let darkOne = SpaceThemeVariants.theme(key: ["#8389FF"], intensity: 0.5, noise: 0, appearance: "dark")
         #expect(!darkOne.isDark && darkOne.colors == ["#8389FF", "#8389FF"] && darkOne.solid)
         #expect(SpaceThemeVariants.theme(key: ["#8389FF"], intensity: 0.5, noise: 0, appearance: "dark").dark == nil)
-        // A colour too dark for a light theme is lifted to Arc's default light half.
-        let lifted = SpaceThemeVariants.light(key: ["#0000F2"], intensity: 0.5, noise: 0)
-        #expect(!lifted.isDark && close(lifted.colors.first, "#CCCCFF"))
+        // A colour that reads dark stays itself on a light Mac, a dark sidebar over the light material, as in Light and
+        // Arc (#677; it was lifted to Arc's default light half before, #0000F2 to #CCCCFF).
+        let kept = SpaceThemeVariants.theme(key: ["#0000F2"], intensity: 0.5, noise: 0, appearance: "auto").resolved(systemDark: false)
+        #expect(kept.isDark && kept.colors == ["#0000F2", "#0000F2"] && kept.usesLightMaterial(systemDark: false))
     }
 
     /// A grey or black picked on Auto or Dark stays a neutral grey or black while macOS is dark, as

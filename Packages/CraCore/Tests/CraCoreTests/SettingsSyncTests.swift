@@ -9,6 +9,37 @@ struct SettingsSyncTests {
         SyncManifest(version: version, device: device, deviceID: "id-\(device)", writtenAt: t0.addingTimeInterval(at), files: ["sidebar.json": "a"])
     }
 
+    /// The copies a file provider makes of a bundle file when two writes to it cross: Cra reads only the four files, and a
+    /// write removes these. Anything else in the folder stays: the iPhone's pin files, easels, a file of the user's.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1562"))
+    func conflictCopiesOfBundleFiles() {
+        let copies = [
+            "sidebar-hector's mbp.json", "sidebar-hector's mbp-44.json", "manifest-hector's mbp-34.json", // OneDrive
+            "settings-hector's mbp.json", "keybindings-Studio-2.json",
+            "sidebar (Studio's conflicted copy 2026-12-11).json", // Dropbox
+            "sidebar 2.json", "manifest 3.json", "settings (1).json", // iCloud Drive, Finder, Google Drive
+            "sidebar.sync-conflict-20261211-184200-ABCDEFG.json", // Syncthing
+        ]
+        for name in copies { #expect(SettingsSync.isConflictCopy(name), "\(name)") }
+        let kept = [
+            "sidebar.json", "manifest.json", "settings.json", "keybindings.json", "phone-pins-iPhone.json", "Easels",
+            "sidebar-.json", "sidebar .json", "sidebar-hector's mbp.txt", "notes.json", "sidebars-old.json",
+            ".sidebar.json.6B29FC40-CA47-1067-B31D-00DD010662DA.tmp", ".sidebar 2.json.icloud", "sidebar-x/y.json",
+        ]
+        for name in kept { #expect(!SettingsSync.isConflictCopy(name), "\(name)") }
+    }
+
+    /// After a space, providers write a number or a parenthesis that is one: a file the user keeps in a folder they named
+    /// Cra themselves (the bundle folder is then that folder) is no copy, and a write leaves it.
+    @Test func filesOfTheUsersAreNoConflictCopies() {
+        for name in ["settings backup.json", "sidebar old.json", "keybindings (mine).json", "manifest copy.json"] {
+            #expect(!SettingsSync.isConflictCopy(name), "\(name)")
+        }
+        for name in ["settings 12.json", "sidebar (2).json", "manifest (Mac mini's conflicted copy).json"] {
+            #expect(SettingsSync.isConflictCopy(name), "\(name)")
+        }
+    }
+
     @Test func manifestRoundTrips() throws {
         let m = SyncManifest(device: "Studio", deviceID: "id-Studio", writtenAt: t0, files: ["sidebar.json": "abc", "settings.json": "def"])
         let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601
@@ -408,6 +439,26 @@ struct SettingsSyncTests {
         #expect(merged.toolbarDefaultMigrated, "a migration never runs again because of a synced file")
     }
 
+    /// Review, 11 Dec 2026: the home page's Default Browser bar is about this Mac: a week's try started on another Mac (with
+    /// its path to the browser to go back to) or its snooze never arrives here, nor does the version this Mac updated to;
+    /// the cards and switches do sync.
+    @Test func theHomePagesDefaultBrowserStateStaysOnEachMac() {
+        var mine = AppSettings()
+        mine.homePage.defaultBrowserSnoozedUntil = Date(timeIntervalSince1970: 1_800_000_000)
+        mine.homePage.noteUpdate(to: "1.0.0")
+        var remote = AppSettings()
+        remote.homePage.defaultBrowserTrial = DefaultBrowserTrial(started: Date(timeIntervalSince1970: 1_799_000_000),
+                                                                  previousApp: "/Applications/Google Chrome.app")
+        remote.homePage.noteUpdate(to: "0.1.70")
+        remote.homePage.greeting = true
+        remote.homePage.add(FrequentSites.Site(host: "a.com", url: "https://a.com/", title: "A"))
+        let merged = mine.applyingSynced(remote)
+        #expect(merged.homePage.defaultBrowserTrial == nil)
+        #expect(merged.homePage.defaultBrowserSnoozedUntil == mine.homePage.defaultBrowserSnoozedUntil)
+        #expect(merged.homePage.whatsNewVersion == "1.0.0")
+        #expect(merged.homePage.greeting && merged.homePage.pinnedSites.map(\.host) == ["a.com"])
+    }
+
     @Test func aBundleSummaryCountsSpacesAndTabs() {
         var doc = SidebarDocument.fresh()
         let space = doc.spaces[0]
@@ -438,6 +489,26 @@ struct SettingsSyncTests {
         var muted = switched
         if case .tab(var t) = muted.items[0].data { t.muted = true; muted.items[0].data = .tab(t) }
         #expect(muted.withoutActivity() != switched.withoutActivity())
+    }
+
+    /// Identical live-folder polls only advance `liveFolder.lastFetch`, which `withoutActivity()` strips so
+    /// CloudKit sync does not treat a no-op refresh as a dirty document.
+    @Test func withoutActivityStripsLiveFolderLastFetch() {
+        var folder = SidebarItem.folder("Pull Requests", parent: nil)
+        var live = LiveFolderData()
+        live.lastFetch = t0
+        folder.liveFolder = live
+        let first = SidebarDocument(spaceOrder: [], spaces: [], items: [folder])
+
+        var polled = first
+        polled.items[0].liveFolder?.lastFetch = t0.addingTimeInterval(60)
+        #expect(polled != first)
+        #expect(polled.withoutActivity() == first.withoutActivity())
+        #expect(polled.withoutActivity().items[0].liveFolder?.lastFetch == nil)
+
+        var failed = polled
+        failed.items[0].liveFolder?.lastError = .network
+        #expect(failed.withoutActivity() != polled.withoutActivity())
     }
 
     // MARK: An easel file on this Mac, as a write sends it
@@ -477,5 +548,48 @@ struct SettingsSyncTests {
         history.remember(UUID(), .fresh(), easels: [held])
         history.remember(UUID(), .fresh())
         #expect(history.remembers(easel: held.id) && !history.remembers(easel: other))
+    }
+}
+
+/// The line under the "Sync with iCloud" switch says what would turn it on.
+struct ICloudSyncUnavailableTests {
+    /// macOS gives apps no iCloud identity when iCloud Drive is off, just as when nobody is signed
+    /// in, and the line told a signed-in Mac to sign in to iCloud.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1167"))
+    func noIdentityNamesICloudDriveAsWellAsSigningIn() {
+        let line = ICloudSyncUnavailable.reason(hasIdentity: false)
+        #expect(line.contains("iCloud Drive"))
+        #expect(line.contains("Sign in to iCloud"))
+    }
+
+    /// A look after a folder change that finds this Mac's own bundle saw this Mac's own write: it doesn't write again,
+    /// or a page that keeps changing its title rewrites the bundle every 2 s (#1707). Every other look writes as before.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1707"))
+    func aLookAtThisMacsOwnWriteWritesNothing() {
+        #expect(!SettingsSync.writesLocalChanges(afterFolderChange: true, folderHoldsOwnBundle: true))
+        // Another Mac's bundle: a merge that kept a change made here goes up with it.
+        #expect(SettingsSync.writesLocalChanges(afterFolderChange: true, folderHoldsOwnBundle: false))
+        // The 30-second look and the write soon after a change.
+        #expect(SettingsSync.writesLocalChanges(afterFolderChange: false, folderHoldsOwnBundle: true))
+        #expect(SettingsSync.writesLocalChanges(afterFolderChange: false, folderHoldsOwnBundle: false))
+    }
+
+    @Test func anIdentityWithoutTheContainerIsThisBuild() {
+        #expect(ICloudSyncUnavailable.reason(hasIdentity: true) == "This build of Cra cannot use iCloud. The signed release can.")
+    }
+}
+
+/// How often sync's poller looks besides when the folder watcher, iCloud's metadata query or CloudKit's push asks it to.
+struct SyncPollPaceTests {
+    /// GitHub #2224: the poller looked every 30 seconds for as long as Cra ran, in the background too: 120 wake-ups an
+    /// hour, most finding nothing. Behind other apps it looks every 5 minutes, and coming forward once right away.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/2224"))
+    func thePollerLooksLessOftenInTheBackgroundAndRightAwayComingForward() {
+        var pace = SyncPollPace()
+        #expect(pace.interval == 30, "Cra in front, as before")
+        // Each change of the app's state, and whether the poller looked right away and at what interval after it.
+        let steps = [false, false, true, true].map { active in (looked: pace.appBecame(active: active), interval: pace.interval) }
+        #expect(steps.map(\.looked) == [false, false, true, false], "only coming forward looks right away, once")
+        #expect(steps.map(\.interval) == [300, 300, 30, 30], "every 5 minutes behind other apps, every 30 seconds in front")
     }
 }

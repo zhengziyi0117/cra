@@ -45,6 +45,60 @@ public enum ThemeEditorReveal {
     }
 }
 
+/// Close in the direction of the opening point, but become transparent while
+/// still card-shaped. Collapsing all the way to zero made the last frames a stripe.
+public enum ThemeEditorDismissal {
+    public static let duration: TimeInterval = 0.20
+    public static let endScale: CGFloat = 0.56
+
+    public static func sample(at time: TimeInterval, duration: TimeInterval = duration) -> (scale: CGFloat, opacity: CGFloat) {
+        let t = CGFloat(min(1, max(0, time / duration)))
+        let eased = t * t * (3 - 2 * t)
+        return (1 - (1 - endScale) * eased, (1 - eased) * (1 - 0.32 * eased))
+    }
+}
+
+/// Where Arc's theme editor (Edit Theme Color…) stands in its window: at the height of the click that opened it (#1196).
+///
+/// The reporter's three screenshots of Arc on #1196 (6 Dec 2026, a 1205 pt tall window, the sidebar's menu opened
+/// near its top, halfway down and near its bottom): the card stood at the window's top, with its middle 8 pt from
+/// the window's (602 pt down, card 350 to 853), and at the window's bottom. So its middle follows the click, and it
+/// stays inside the window. Cra always put it at the top. The reporter's recording on #942 agrees: the card grew
+/// from the clicked row's height. Opened from a key or a command, there is no click, so it stays at the top.
+public enum ThemeEditorPlacement {
+    /// The card's top in points below the window's top: its middle at `click` (points below the window's top),
+    /// kept `margin` inside the window's top and bottom; without a click, or in a window too short for the card,
+    /// `margin` below the top.
+    public static func cardTop(click: CGFloat?, cardHeight: CGFloat, windowHeight: CGFloat, margin: CGFloat) -> CGFloat {
+        let lowest = max(margin, windowHeight - margin - cardHeight)
+        guard let click else { return margin }
+        return min(lowest, max(margin, click - cardHeight / 2))
+    }
+
+    /// The Spaces brush centres the panel on the click in screen coordinates. Arc leaves 30 pt
+    /// above the panel. Give up that gap if needed to fit the panel between the menu bar and Dock.
+    public static func panelBottom(clickY: CGFloat, panelHeight: CGFloat, screenTop: CGFloat, visible: CGRect) -> CGFloat {
+        let top = min(visible.maxY, screenTop - 30)
+        let highest = max(visible.minY, top - panelHeight)
+        // In Arc the click sits 266 pt down the 534 pt panel, one point above its centre.
+        let centred = clickY - panelHeight / 2 - 1
+        return min(highest, max(visible.minY, centred))
+    }
+
+    /// Where the editor's panel stands beside a Spaces page card (`cardMinX`…`cardMaxX` on screen): its left edge flush
+    /// with the card's right edge, as Arc's, even past the window's edge (offline Arc 1.163, 1 Nov 2026). The card it
+    /// holds is `side` in from each of the panel's edges, room for its shadow, which may go past the screen.
+    /// A card near the screen's right edge put the editor past it, out of reach (#1984): then the panel's right edge
+    /// is flush with the card's left edge, so the card it colours stays in sight; with no room there either it is kept
+    /// on the screen, its left edge first.
+    public static func besideCard(cardMinX: CGFloat, cardMaxX: CGFloat, panelWidth: CGFloat, side: CGFloat,
+                                  screenMinX: CGFloat, screenMaxX: CGFloat) -> CGFloat {
+        if cardMaxX + panelWidth - side <= screenMaxX { return cardMaxX }
+        if cardMinX - panelWidth + side >= screenMinX { return cardMinX - panelWidth }
+        return max(screenMinX - side, min(cardMaxX, screenMaxX + side - panelWidth))
+    }
+}
+
 /// The theme editor's card over the window: blurred, the page behind it showing through, as Arc's (#942).
 ///
 /// Arc's card on the reporter's screenshot and recording (#942) shows the page behind it blurred: averaged over

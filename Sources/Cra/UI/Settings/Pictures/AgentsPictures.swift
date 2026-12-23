@@ -139,11 +139,81 @@ enum AgentsArt {
             .at(7, 4)
         }
     }
+
+    /// Show what agents do: the agent's page in front, its face at work on it, and an eye.
+    static var showsWork: some View {
+        ArtCanvas(tint: .mint) {
+            ArtWindow(tint: .mint, width: 74, height: 48, rows: 4, selected: 2) {
+                ZStack(alignment: .topLeading) {
+                    ArtLines(count: 4, width: 34, height: 1.8, spacing: 2.3).at(4, 5)
+                    ArtAgentFace(size: 9).at(22, 22)
+                }
+            }
+            .at(7, 4)
+            ArtSymbol(name: "eye.fill", size: 9, color: ArtTint.mint.ink, weight: .bold)
+                .padding(3).background(Circle().fill(Color.white)).artLift(1)
+                .at(64, 30)
+        }
+    }
+
+    /// Show the pill only on pages the agent works in: the agent's page with its pill, and a page beside it with none.
+    static var pillPerPage: some View {
+        ArtCanvas(tint: .sky) {
+            ArtWindow(tint: .sky, width: 40, height: 46, sidebar: false) {
+                ZStack(alignment: .topLeading) {
+                    ArtLines(count: 3, width: 20, height: 1.8, spacing: 2.3).at(3, 5)
+                    ArtAgentPill(width: 22, height: 6).at(3, 34)
+                }
+            }
+            .at(4, 5)
+            ArtWindow(tint: .sky, width: 40, height: 46, sidebar: false) {
+                ArtLines(count: 5, width: 20, height: 1.8, spacing: 2.3).at(3, 5)
+            }
+            .at(46, 5)
+        }
+    }
+
+    /// Agent card in the sidebar: the sidebar's rows, and the agent's card at their foot.
+    static var agentCard: some View {
+        ArtCanvas(tint: .lavender) {
+            ArtWindow(tint: .lavender, width: 74, height: 48, rows: 4, selected: 3).at(7, 4)
+            ZStack {
+                RoundedRectangle(cornerRadius: 3, style: .continuous).fill(Color(red: 0.11, green: 0.11, blue: 0.12))
+                HStack(spacing: 2.5) {
+                    ArtAgentFace(size: 6, fill: .white, eyes: Color(red: 0.11, green: 0.11, blue: 0.12), rim: nil)
+                    Capsule().fill(Color.white.opacity(0.75)).frame(width: 15, height: 2)
+                }
+            }
+            .frame(width: 30, height: 11)
+            .artLift(1)
+            .at(9, 38)
+        }
+    }
+
+    /// Mark in the sidebar: a tab's row in a soft glow of Dia's gradient (Glow around the row, Discussion #1227), and the
+    /// agent's face at its end.
+    static var sidebarMark: some View {
+        let dia = MCPAgentPresence.PageGlow.colours.map { Color(.sRGB, red: $0.red, green: $0.green, blue: $0.blue) }
+        let across = LinearGradient(colors: dia, startPoint: .leading, endPoint: .trailing)
+        return ArtCanvas(tint: .mint) {
+            ArtCard(width: 66, height: 16, corner: 4) {
+                HStack(spacing: 4) {
+                    RoundedRectangle(cornerRadius: 1.5).fill(ArtTint.mint.ink.opacity(0.8)).frame(width: 7, height: 7)
+                    Capsule().fill(ArtTint.mint.ink.opacity(0.5)).frame(width: 33, height: 2.2)
+                    ArtAgentFace(size: 7)
+                }
+                .frame(width: 66, height: 16)
+            }
+            .background(RoundedRectangle(cornerRadius: 4.5).stroke(across, lineWidth: 1.5).blur(radius: 1.6))
+            .overlay(RoundedRectangle(cornerRadius: 4).stroke(across, lineWidth: 0.6))
+            .at(11, 22)
+        }
+    }
 }
 
 // MARK: - Big pictures for the top of the pane
 
-/// The band at the top of Settings ▸ Agents, like Max's: agents' faces round "Agents".
+/// The band at the top of Settings ▸ AI ▸ Agents, like Max's: agents' faces round "Agents".
 struct AgentsBanner: View {
     static let ground = Color(.sRGB, red: 0.38, green: 0.31, blue: 0.86)
 

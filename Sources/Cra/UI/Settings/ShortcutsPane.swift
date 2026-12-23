@@ -9,8 +9,10 @@ struct ShortcutsPane: View {
     let nav: SettingsNavigation
     let actions: SettingsActions
     @Environment(KeyBindingRegistry.self) private var bindings
+    @Environment(SidebarStore.self) private var store
     @State private var query = ""
     @State private var selectedID: String?
+    @Environment(\.colorScheme) private var colorScheme
 
     private static let listWidth: CGFloat = 340
     private static let rowHeight: CGFloat = 48
@@ -49,7 +51,7 @@ struct ShortcutsPane: View {
                 Label("Learn the Essential Shortcuts", systemImage: "command.circle.fill")
                     .font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
                     .padding(.horizontal, 10).frame(height: 24)
-                    .background(RoundedRectangle(cornerRadius: 5.5, style: .continuous).fill(Color.settingsBlue))
+                    .background(RoundedRectangle(cornerRadius: 5.5, style: .continuous).fill(Color.settingsAccent))
             }
             .buttonStyle(.plain)
         }
@@ -62,7 +64,12 @@ struct ShortcutsPane: View {
 
     /// Every action but Help's, by name; the ones the user changed first, as Arc's "Customized Shortcuts".
     private var visible: [(title: String, actions: [KeyAction])] {
-        let all = bindings.actions.filter { $0.section != .help && ShortcutSearch.matches(query, name: $0.name, shortcuts: $0.shortcuts) }
+        // The commands of cards only while Open folders on cards is on (TabGroupEdits.offers).
+        let cards = store.settings.folderCards
+        let all = bindings.actions.filter {
+            $0.section != .help && TabGroupEdits.offers(action: $0.id, cards: cards)
+                && ShortcutSearch.matches(query, name: $0.name, shortcuts: $0.shortcuts)
+        }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         let customized = all.filter { bindings.isOverridden($0.id) }
         let rest = all.filter { !bindings.isOverridden($0.id) }
@@ -71,7 +78,9 @@ struct ShortcutsPane: View {
 
     private func conflicts(of a: KeyAction) -> [KeyAction] {
         guard let s = a.primary else { return [] }
-        return bindings.actions.filter { $0.id != a.id && $0.shortcuts.contains(s) }
+        // A key shared with a command cards hide while they are off is no conflict (TabGroupEdits.offers).
+        let cards = store.settings.folderCards
+        return bindings.actions.filter { $0.id != a.id && $0.shortcuts.contains(s) && TabGroupEdits.offers(action: $0.id, cards: cards) }
     }
 
     private var list: some View {
@@ -107,6 +116,10 @@ struct ShortcutsPane: View {
         .overlay(RoundedRectangle(cornerRadius: SettingsMetrics.cardCorner, style: .continuous).strokeBorder(Color.settingsHairline, lineWidth: 1))
     }
 
+    /// The list's key chips: dark in dark mode, as Arc's (#2156, CraCore ShortcutChipStyle).
+    private var chip: ShortcutChipStyle { ShortcutChipStyle.style(dark: colorScheme == .dark) }
+    private static func color(_ t: ShortcutChipStyle.Tone) -> Color { Color(white: t.white, opacity: t.alpha) }
+
     private func row(_ a: KeyAction) -> some View {
         let selected = a.id == selectedID
         return Button { selectedID = a.id } label: {
@@ -114,9 +127,10 @@ struct ShortcutsPane: View {
                 Text(a.name).font(.system(size: 13)).lineLimit(1)
                 Spacer(minLength: 8)
                 Text(a.shortcuts.isEmpty ? "---" : a.shortcuts.map(\.display).joined(separator: " "))
-                    .font(.system(size: 12, weight: .medium)).foregroundStyle(Color.black.opacity(0.6))
+                    .font(.system(size: 12, weight: .medium)).foregroundStyle(Self.color(chip.keys))
                     .frame(width: 64, height: 24)
-                    .background(RoundedRectangle(cornerRadius: 5.5, style: .continuous).fill(Color.white))
+                    .background(RoundedRectangle(cornerRadius: 5.5, style: .continuous).fill(Self.color(chip.fill)))
+                    .overlay(RoundedRectangle(cornerRadius: 5.5, style: .continuous).strokeBorder(Self.color(chip.edge), lineWidth: 1))
             }
             .padding(.horizontal, 24)
             .frame(height: Self.rowHeight)
@@ -204,23 +218,31 @@ struct ShortcutsPane: View {
     }
 }
 
-/// One of the big keys over a shortcut's name: a light cap on a darker rim, the glyph in blue.
-private struct BigKeyCap: View {
+/// One of the big keys over a shortcut's name: a light cap on a darker rim, in the Mac's accent colour as Arc's (#2156).
+struct BigKeyCap: View {
     let glyph: String
     var dim = false
-    private static let rim = Color(.sRGB, red: 0.1, green: 0.38, blue: 0.9)
+
+    /// The keys' colours for the accent colour now (CraCore ShortcutKeyCapColors).
+    static var colors: ShortcutKeyCapColors {
+        let accent = NSColor.controlAccentColor.usingColorSpace(.sRGB) ?? .systemBlue
+        return ShortcutKeyCapColors(accent: RGB(Double(accent.redComponent), Double(accent.greenComponent), Double(accent.blueComponent)))
+    }
+
+    private static func color(_ c: RGB) -> Color { Color(.sRGB, red: c.r, green: c.g, blue: c.b) }
 
     var body: some View {
+        let keys = Self.colors
         ZStack {
-            RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Self.rim)
+            RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Self.color(keys.rim))
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(LinearGradient(colors: [Color(.sRGB, red: 0.86, green: 0.92, blue: 1), Color(.sRGB, red: 0.7, green: 0.8, blue: 0.97)], startPoint: .top, endPoint: .bottom))
+                .fill(LinearGradient(colors: [Self.color(keys.capTop), Self.color(keys.capBottom)], startPoint: .top, endPoint: .bottom))
                 .padding(.init(top: 4, leading: 4, bottom: 8, trailing: 4))
             Group {
                 if glyph == "☺" { Image(systemName: "face.smiling").font(.system(size: 26, weight: .semibold)) }
                 else { Text(glyph).font(.system(size: glyph.count > 2 ? 20 : 30, weight: .bold)) }
             }
-            .foregroundStyle(Self.rim)
+            .foregroundStyle(Self.color(keys.glyph))
             .offset(y: -2)
         }
         .frame(width: 64, height: 64)
@@ -242,11 +264,11 @@ struct ShortcutRecorder: View {
         } label: {
             Text(recording ? "Press keys…" : (action.shortcuts.isEmpty ? "Record Shortcut" : "Change Shortcut"))
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(recording ? Color.settingsBlue : Color.primary)
+                .foregroundStyle(recording ? Color.settingsAccent : Color.primary)
                 .frame(maxWidth: .infinity)
                 .frame(height: SettingsMetrics.controlHeight)
                 .background(RoundedRectangle(cornerRadius: 5.5, style: .continuous).fill(Color.primary.opacity(0.1)))
-                .overlay(RoundedRectangle(cornerRadius: 5.5, style: .continuous).strokeBorder(recording ? Color.settingsBlue : Color.clear))
+                .overlay(RoundedRectangle(cornerRadius: 5.5, style: .continuous).strokeBorder(recording ? Color.settingsAccent : Color.clear))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -307,6 +329,8 @@ enum ShortcutDescriptions {
         "capturePage": "Take a screenshot of the page.",
         ChatGPTCommandBar.actionID: "Compose a ChatGPT message in the Command Bar.",
         "print": "Print the page.",
+        "installApp": "Make the page an app of its own, with its own window and Dock icon.",
+        "notifyMe": "Have Cra check the page now and then, and tell you when what you described shows up.",
         "copyURL": "Copy the page’s URL.",
         "copyURLMarkdown": "Copy the page’s title and URL as a Markdown link.",
         "pasteAndGo": "Open the copied link as a new tab, or search the copied text. In a text field it just pastes.",
@@ -315,7 +339,11 @@ enum ShortcutDescriptions {
         "findPrevious": "Jump to the previous match.",
         "toggleSidebar": "Show or hide the sidebar.",
         "toggleToolbar": "Show or hide the toolbar above the page.",
+        "readerMode": "Show the page’s article alone as clean text, or go back to the page.",
+        "toggleDarkWebsites": "Turn Dark websites on or off: light sites drawn dark while websites are in dark mode.",
+        "toggleDarkWebsiteForSite": "Draw the current site dark, or keep it light as it draws itself.",
         "stop": "Stop loading the page.",
+        ExitShortcut.id: ExitShortcut.summary,
         "reload": "Reload the page.",
         "hardReload": "Reload the page, ignoring cached content.",
         "clearCache": "Clear the browser cache and reload the page.",
@@ -332,14 +360,20 @@ enum ShortcutDescriptions {
         "jsConsole": "Open the developer tools on the Console panel.",
         "pictureInPicture": "Pop the playing video out into a floating window.",
         "addSplitView": "Open another page beside this one.",
+        "addRightSplit": "Open another page to the right of the focused pane.",
+        "addBottomSplit": "Open another page below the focused pane.",
         "closeSplitPane": "Close the focused split pane.",
         "separateFromSplit": "Move the page out of the split view into its own tab.",
         "expandSplitPane": "Give the focused split pane the window, leaving the other panes narrow.",
         "flipSplitOrientation": "Switch the split view between side by side and stacked.",
         "nextSplitPane": "Focus the next split pane.",
         "previousSplitPane": "Focus the previous split pane.",
+        "focusPaneLeft": "Focus the pane to the left in the split view.",
+        "focusPaneRight": "Focus the pane to the right in the split view.",
+        "focusPaneUp": "Focus the pane above in the split view.",
+        "focusPaneDown": "Focus the pane below in the split view.",
         "nextSpace": "Switch to the next space, or out of the Library to the first one.",
-        "previousSpace": "Switch to the previous space. On the first space, open the Library.",
+        "previousSpace": "Switch to the previous space. On the first space, go to the last one.",
         "editTheme": "Open the space’s theme editor: its colours, grain and light or dark.",
         "renameSpace": "Give the current space a new name.",
         "changeProfile": "Pick the profile the space’s sign-ins, cookies and extensions come from.",
@@ -352,11 +386,15 @@ enum ShortcutDescriptions {
         "recentTabBackward": "Cycle backwards through recent tabs in the tab switcher.",
         "recentTabAllSpaces": "Open the tab switcher on recent tabs from every space. Picking one goes to its space; a quick tap goes back.",
         "recentTabAllSpacesBackward": "Cycle backwards through recent tabs from every space.",
-        "clearToday": "Archive today’s tabs, except the one on screen and any playing sound.",
+        "clearToday": "Archive background Today tabs. Clear again to archive the last tab if it isn’t playing.",
         "favoriteTab": "Add the tab to the favorites grid.",
         "renameTab": "Give the tab a name of your own.",
         "duplicateTab": "Open a copy of the tab.",
+        "openTabInLittleWindow": "Open the tab’s page in a Little Window. The tab stays where it is.",
+        "newGroupWithTab": "Put the current tab in a new group in its place, with the group’s name ready to type.",
+        "newTabInGroup": "Open a new tab at the end of the current tab’s group or folder.",
         "resetTab": "Return a pinned tab to its original URL.",
+        "unloadTab": "Close the open tab’s page to free memory. The tab stays, and loads again when you open it.",
         "muteTab": "Mute or unmute the tab.",
         "pauseAllMedia": "Pause the audio and video playing in every window, space and profile. Sleeping tabs stay asleep, and nothing starts playing again by itself.",
         "goBack": "Go back a page.",
@@ -367,6 +405,7 @@ enum ShortcutDescriptions {
         "promoteLittleWindow": "Move the Little Window’s or Peek’s page into the space its Open in button names.",
         "closeLittleWindows": "Close all Little Windows.",
         "settings": "Open Settings.",
+        "shareCra": "Copy or share a link that helps a friend move from Arc to Cra.",
         "setDefaultBrowser": "Make Cra the default browser.",
         "importData": "Bring tabs, spaces and extensions over from Arc or Dia.",
         "connectAgent": "Let Claude, Codex, Cursor or another AI agent on this Mac use Cra.",

@@ -39,10 +39,30 @@ public struct LiveFolderPluginConfiguration: Codable, Equatable {
         self.sessionOrigins = sessionOrigins
     }
 
+    /// The presentation's sign-in switch, kept in `settings` (the plug-in reads it too): only "off" is
+    /// stored, so folders from before it read as required.
+    public static let signInRequiredKey = "signInRequired"
+
+    public var signInRequired: Bool {
+        get { settings[Self.signInRequiredKey] != "false" }
+        set { settings[Self.signInRequiredKey] = newValue ? nil : "false" }
+    }
+
+    /// The last answer's warning and sign-in rows, unless the sign-in switch is off (#1279).
+    public var heldBackWarning: String? { signInRequired ? snapshot?.warning : nil }
+    public var heldBackActions: [LiveFolderPluginSnapshot.Action] { signInRequired ? snapshot?.actions ?? [] : [] }
+
     public func selectedOption(for group: LiveFolderPluginPresentation.OptionGroup) -> String? {
         if let value = settings[group.id], group.choices.contains(where: { $0.id == value }) {
             return value
         }
         return group.choices.first(where: { $0.enabledByDefault == true })?.id ?? group.choices.first?.id
     }
+}
+
+extension LiveFolderPluginConfiguration {
+    /// Whether a refresh asks the plugin for its sign-in link and labels first. Once they're known a routine poll skips
+    /// the call; a forced refresh (the folder's settings or filters just changed) asks again, since the labels depend
+    /// on them: a GitLab server's address, a GitHub enterprise's name.
+    public func readsSignIn(force: Bool) -> Bool { signIn == nil || force }
 }

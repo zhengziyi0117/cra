@@ -1,11 +1,29 @@
 import CoreGraphics
 import Foundation
 
+/// What the window's side safe areas mean, for each thing that reads them. iOS reports three kinds of
+/// side band on an iPhone: the closed Duo's status column (upright, one side), the closed Duo's camera
+/// turned to the side (on its side, one side), and the Dynamic Island in landscape (on its side, both
+/// sides alike). Each rule keeps the one it is about and ignores the others:
+///
+/// - `applied`: the sheet and the dock keep clear of the closed Duo's status column.
+/// - `pageScroll`: a page gets no sideways room from the column, which it runs under; landscape keeps the notch's.
+/// - `MobileBottomBar.sideInsets`: the bar's buttons keep clear of the camera on its side, and of nothing else.
 public enum MobileSideInsets {
     /// Only portrait-shaped windows with side insets use them: the closed Duo's status column, leaving ordinary iPhones unchanged.
     public static func applied(size: CGSize, safeLeft: CGFloat, safeRight: CGFloat) -> (left: CGFloat, right: CGFloat) {
         guard size.height > size.width, safeLeft > 0 || safeRight > 0 else { return (0, 0) }
         return (safeLeft, safeRight)
+    }
+
+    /// A page's side scroll insets. Its view spans the window, so a side inset is room to slide the
+    /// page sideways: in a portrait-shaped window (the closed Duo's status column) there is none.
+    /// Landscape keeps the notch's sides. A window with the Duo's column (`MobileSideRail.column`, the open Duo too)
+    /// has none, whichever Duo Layout is picked: the rail lays the page out clear of the column (#1682), and with the
+    /// bottom bar the column over the page's side would let a light swipe slide it over by its width (#1734).
+    public static func pageScroll(size: CGSize, safeLeft: CGFloat, safeRight: CGFloat) -> (left: CGFloat, right: CGFloat) {
+        guard MobileSideRail.column(size: size, safeLeft: safeLeft, safeRight: safeRight) == nil else { return (0, 0) }
+        return size.width > size.height ? (safeLeft, safeRight) : (0, 0)
     }
 }
 
@@ -39,6 +57,13 @@ public enum MobileSearchSheet {
     public static func openFieldFrame(width: CGFloat, sideInsets: (left: CGFloat, right: CGFloat)) -> CGRect {
         CGRect(x: sideInsets.left + fieldSideInset, y: topInset,
                width: width - sideInsets.left - sideInsets.right - 2 * fieldSideInset, height: fieldHeight)
+    }
+
+    /// The suggestion rows under the field, `top` down: across the sheet, less its side insets, so on the closed Duo
+    /// they keep to the left of the status column as the field does (#1926; they ran under the clock and a live activity).
+    public static func listFrame(width: CGFloat, top: CGFloat, rows: Int, sideInsets: (left: CGFloat, right: CGFloat)) -> CGRect {
+        CGRect(x: sideInsets.left, y: top, width: max(0, width - sideInsets.left - sideInsets.right),
+               height: CGFloat(rows) * rowHeight)
     }
 
     /// The sheet's height above the keyboard: 302 pt, whatever is typed.
@@ -153,10 +178,21 @@ public enum MobileSearchSheet {
     /// How much of the field's right end the typed text keeps clear of: the accessory's, or in
     /// incognito the "Incognito" word's too (`wordWidth` wide, left of the `maskWidth` mask), as
     /// the word stays beside the clear button while there is text.
-    public static func textTrailingReserve(incognitoWordWidth wordWidth: CGFloat?, maskWidth: CGFloat) -> CGFloat {
-        guard let wordWidth else { return 49 }
-        return max(49, incognitoTrailingInset + maskWidth + incognitoLabelGap + wordWidth + 6)
+    /// `micShown`: the empty field's microphone and incognito mask stand at its right end, and the
+    /// text area stops `micTextGap` short of the mic's glyph. Left to right, "Search..." and the
+    /// caret start at the left and never reached them, but a right-to-left keyboard (Arabic,
+    /// Hebrew, Persian) puts them at the right end, on the mic (#1243).
+    public static func textTrailingReserve(incognitoWordWidth wordWidth: CGFloat?, maskWidth: CGFloat,
+                                           micShown: Bool = false) -> CGFloat {
+        let base = wordWidth.map { max(49, incognitoTrailingInset + maskWidth + incognitoLabelGap + $0 + 6) } ?? 49
+        guard micShown else { return base }
+        return max(base, 26.5 + 40 + micGlyphHalfWidth + micTextGap)
     }
+
+    /// Half the mic glyph's width (14 pt symbol, about 16 pt wide), and the gap the empty field's
+    /// text keeps from it.
+    public static let micGlyphHalfWidth: CGFloat = 8
+    public static let micTextGap: CGFloat = 10
 
     /// The microphone, 40 pt left of the accessory: left of the incognito mask while the field is
     /// empty.
@@ -282,6 +318,12 @@ public enum MobileBottomBar {
         return pageIsLight
     }
 
+    /// Incognito's black bar and drawer take the dark appearance. Over the tab row with no
+    /// drawer out, the floating buttons take the app's own appearance.
+    public static func darkAppearance(incognito: Bool, floats: Bool, drawerShowing: Bool) -> Bool {
+        incognito && (!floats || drawerShowing)
+    }
+
     public struct Frames: Equatable {
         public var bar: CGRect
         public var tabs: CGRect
@@ -289,18 +331,35 @@ public enum MobileBottomBar {
         public var menu: CGRect
     }
 
-    /// The bar and its three controls in a view of `size` whose bottom safe area is `safeBottom`.
+    /// How far the bar's side buttons keep in from each edge: on its side, the closed iPhone Duo's
+    /// camera column. Turned clockwise, its camera sits in the bottom-right corner, right over the
+    /// page-menu button, and iOS reports it as a band down that one side. An iPhone on its side
+    /// reports the same band on both sides for its Dynamic Island, which stands at mid-height,
+    /// clear of the bar, so its buttons keep their places. Upright, none: the column is above the bar.
+    /// Open, the Duo's inner screen is wider than tall as well, with its status column down the right at the top:
+    /// it is a wide screen (`MobileScreenClass`), whose buttons keep to the 540 pt band in the middle.
+    public static func sideInsets(size: CGSize, safeLeft: CGFloat, safeRight: CGFloat) -> (left: CGFloat, right: CGFloat) {
+        guard size.width > size.height, size.height < MobileScreenClass.wideShortSide, safeLeft != safeRight else {
+            return (0, 0)
+        }
+        return (safeLeft, safeRight)
+    }
+
+    /// The bar and its three controls in a view of `size` whose bottom safe area is `safeBottom`,
+    /// the controls kept `sides` in from its edges (`sideInsets`).
     /// `band`: how far across the side buttons may sit, centred (MobileScreenClass.barBand: 540 pt on the open Duo, #866).
-    public static func frames(in size: CGSize, safeBottom: CGFloat, band: CGFloat = .infinity) -> Frames {
+    public static func frames(in size: CGSize, safeBottom: CGFloat, band: CGFloat = .infinity,
+                              sides: (left: CGFloat, right: CGFloat) = (0, 0)) -> Frames {
         let barHeight = height + safeBottom
         let bar = CGRect(x: 0, y: size.height - barHeight, width: size.width, height: barHeight)
-        let across = min(size.width, band), left = (size.width - across) / 2
+        let room = size.width - sides.left - sides.right
+        let across = min(room, band), left = sides.left + (room - across) / 2
         let centerY = bar.minY + controlsCenterY
         func circle(_ centerX: CGFloat) -> CGRect {
             CGRect(x: centerX - sideButtonDiameter / 2, y: centerY - sideButtonDiameter / 2,
                    width: sideButtonDiameter, height: sideButtonDiameter)
         }
-        let pill = CGRect(x: (size.width - pillSize.width) / 2, y: centerY - pillSize.height / 2,
+        let pill = CGRect(x: sides.left + (room - pillSize.width) / 2, y: centerY - pillSize.height / 2,
                           width: pillSize.width, height: pillSize.height)
         return Frames(bar: bar, tabs: circle(left + sideButtonCenterInset), pill: pill,
                       menu: circle(left + across - sideButtonCenterInset))
@@ -330,8 +389,9 @@ public enum MobileBottomBar {
     /// tab button and the bar round it, from the screen's edge to halfway to the pill, the bar's
     /// whole height. The button's own 47 pt circle let a thumb that came down beside it open
     /// the tab row instead.
-    public static func previousTabZone(in size: CGSize, safeBottom: CGFloat) -> CGRect {
-        let frames = frames(in: size, safeBottom: safeBottom)
+    public static func previousTabZone(in size: CGSize, safeBottom: CGFloat,
+                                       sides: (left: CGFloat, right: CGFloat) = (0, 0)) -> CGRect {
+        let frames = frames(in: size, safeBottom: safeBottom, sides: sides)
         return CGRect(x: 0, y: frames.bar.minY, width: (frames.tabs.maxX + frames.pill.minX) / 2, height: frames.bar.height)
     }
 
@@ -339,9 +399,10 @@ public enum MobileBottomBar {
     /// tab button's zone (`previousTabZone`), the pill, the menu button and the bar between them,
     /// its whole height (since 30 Nov 2026; before, the pill alone, as in Arc Search, the rest of
     /// the bar dragging the tab row up).
-    public static func searchPullZone(in size: CGSize, safeBottom: CGFloat) -> CGRect {
-        let frames = frames(in: size, safeBottom: safeBottom)
-        let left = previousTabZone(in: size, safeBottom: safeBottom).maxX
+    public static func searchPullZone(in size: CGSize, safeBottom: CGFloat,
+                                      sides: (left: CGFloat, right: CGFloat) = (0, 0)) -> CGRect {
+        let frames = frames(in: size, safeBottom: safeBottom, sides: sides)
+        let left = previousTabZone(in: size, safeBottom: safeBottom, sides: sides).maxX
         return CGRect(x: left, y: frames.bar.minY, width: size.width - left, height: frames.bar.height)
     }
 

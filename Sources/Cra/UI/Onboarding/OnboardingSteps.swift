@@ -38,25 +38,32 @@ struct TwoLineHeader: View {
 struct CoverStep: View {
     let model: ImportFlowModel
     let c: ImportColors
+    /// The first launch's intro (#1877) lands its mark on this one's place, then brings the rest in.
+    @Environment(\.coverReveal) private var reveal
     var body: some View {
         ZStack(alignment: .topLeading) {
             VStack(alignment: .leading, spacing: 18) {
+                // FirstLaunchIntro.coverMark is this mark's frame: keep them together.
                 BrandMark(size: 56)
+                    .opacity(reveal.mark)
                 Text("A calmer way\nto browse")
                     .font(.system(size: 40, weight: .regular, design: .serif))
                     .tracking(-0.8)
                     .foregroundStyle(c.title)
                     .lineSpacing(2)
+                    .coverReveal(reveal.title)
                 Text("Cra is a native macOS browser with a sidebar instead of a tab strip. Spaces, pinned tabs, a command bar that learns, and an archive that tidies up after you.")
                     .font(.system(size: 15))
                     .lineSpacing(3)
                     .foregroundStyle(c.body)
                     .frame(width: 400, alignment: .leading)
+                    .coverReveal(reveal.body)
             }
             .offset(y: 150)
             // Dia pairs this with a Sign In button; Cra has no accounts for now.
             PrimaryButton(title: "Get Started", c: c, enabled: true) { model.continueFromCover() }
                 .offset(x: -1, y: ImportMetrics.buttonTop)
+                .coverReveal(reveal.button)
         }
     }
 }
@@ -120,7 +127,7 @@ struct UnlockStep: View {
                            : many ? "Some data is encrypted, so macOS will ask for your computer password once for each selected profile."
                                   : "Some data is encrypted, so macOS will ask for your computer password to bring it securely into Cra.", c: c)
             if many {
-                ScrollView {
+                ImportList {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(model.credentialProfiles) { p in
                             SelectableRow(c: c, checked: model.selectedProfiles.contains(p.id), toggle: { model.toggleProfile(p.id) }) {
@@ -129,12 +136,7 @@ struct UnlockStep: View {
                             }
                         }
                     }
-                    .padding(.bottom, 12)
                 }
-                .scrollIndicators(.never)
-                .frame(width: ImportMetrics.columnWidth, height: ImportMetrics.listHeight + 12)
-                .mask(ScrollFade())
-                .offset(y: ImportMetrics.listTop - 8)
             } else {
                 HStack(spacing: 12) {
                     RowSymbol(name: "key.fill", c: c)
@@ -326,7 +328,7 @@ struct PinnedTabsStep: View {
         ZStack(alignment: .topLeading) {
             StepHeader(title: "Keep your favorites handy",
                        subtitle: "Pin the apps you use most so they're always a click away in Cra.", c: c)
-            ScrollView {
+            ImportList(bottom: 8) {
                 LazyVGrid(columns: cols, spacing: 10) {
                     ForEach(model.pinCandidates) { p in
                         PinCard(candidate: p, icon: model.pinIcons[p.host], on: model.selectedPins.contains(p.host), c: c) {
@@ -334,12 +336,7 @@ struct PinnedTabsStep: View {
                         }
                     }
                 }
-                .padding(.vertical, 8)
             }
-            .scrollIndicators(.never)
-            .frame(width: ImportMetrics.columnWidth, height: ImportMetrics.listHeight + 8)
-            .mask(ScrollFade())
-            .offset(y: ImportMetrics.listTop - 8)
             PrimaryButton(title: model.selectedPins.isEmpty ? "Skip" : "Pin \(model.selectedPins.count)", c: c, enabled: true) {
                 model.continueFromPinnedTabs()
             }
@@ -451,7 +448,7 @@ private struct LayoutTile: View {
 /// Drawn after Dia's TabLayout/SidebarSelected and friends (230×180 pt): a 3 pt ring, a 2 pt gap,
 /// the window inset 5 pt (radius 10), 5 pt traffic lights, 54×14 pt sidebar rows on a 19 pt pitch
 /// and the page pane from x 70. Cra's version marks where the address bar sits: the first sidebar
-/// row, or a strip across the top of the page. Settings ▸ Tabs draws the same two pictures.
+/// row, or a strip across the top of the page. Settings ▸ General draws its own, in colour (SettingsArt.addressBar…).
 struct LayoutArt: View {
     let toolbar: Bool
     let selected: Bool

@@ -1,29 +1,38 @@
 import SwiftUI
 
-// Metrics measured from Dia 1.54's import window at 2x (window 928×544 pt, left
-// column inset 32, art panel from x 451); colours from its asset catalogs
-// (BoostBrowser_UnboxingUI / BoostBrowser_Onboarding), dark values checked
-// against pixels. See docs/arc-reverse-engineering.md, "Dia import onboarding".
-enum ImportMetrics {
-    static let inset: CGFloat = 32
-    static let columnWidth: CGFloat = 440
-    static let titleTop: CGFloat = 56
-    static let subtitleTop: CGFloat = 104
-    static let listTop: CGFloat = 174
-    static let listHeight: CGFloat = 280
-    static let buttonTop: CGFloat = 470
-    static let buttonHeight: CGFloat = 42
-    static let artX: CGFloat = 451
-    static let card = CGSize(width: 215, height: 80)
-    static let gap: CGFloat = 10
-}
-
 struct ImportFlowView: View {
     @Bindable var model: ImportFlowModel
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let c = ImportColors(dark: scheme == .dark)
+        Group {
+            if let intro = model.intro {
+                // The first launch's intro over the cover (#1877): the cover's words wait under it and come in as the
+                // intro's mark lands in the cover's own mark's place.
+                TimelineView(.animation) { context in
+                    let frame = intro.frame(at: context.date)
+                    ZStack(alignment: .topLeading) {
+                        c.background
+                        flow(c)
+                            .environment(\.coverReveal, frame.cover)
+                            .disabled(frame.cover.button < 1)
+                        FirstLaunchIntroView(player: intro, frame: frame, c: c)
+                    }
+                }
+            } else {
+                flow(c)
+            }
+        }
+        .frame(width: ImportWindowController.size.width, height: ImportWindowController.size.height)
+        .ignoresSafeArea()
+        // Back from System Settings with Full Disk Access on: read the picked browser again.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.recheckFullDiskAccess()
+        }
+    }
+
+    private func flow(_ c: ImportColors) -> some View {
         ZStack(alignment: .topLeading) {
             c.background
             if model.step == .outro {
@@ -64,11 +73,6 @@ struct ImportFlowView: View {
             }
         }
         .frame(width: ImportWindowController.size.width, height: ImportWindowController.size.height)
-        .ignoresSafeArea()
-        // Back from System Settings with Full Disk Access on: read the picked browser again.
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            model.recheckFullDiskAccess()
-        }
     }
 }
 
@@ -96,8 +100,8 @@ struct StepHeader: View {
     }
 }
 
-/// Dia's NewDefaultBrowserView: three DefaultBrowserCheckboxRows (title and
-/// subtitle over the rebrand row background) under a two-line title.
+/// Dia's NewDefaultBrowserView: its DefaultBrowserCheckboxRows (title and subtitle over the rebrand row background)
+/// under a two-line title, without Dia's Add to Dock row, which restarted the Dock (#1962).
 private struct DefaultBrowserStep: View {
     @Bindable var model: ImportFlowModel
     let c: ImportColors
@@ -117,11 +121,6 @@ private struct DefaultBrowserStep: View {
                               toggle: { model.setAsDefault.toggle() }) {
                     RowTitle(title: "Set Cra as default browser",
                              caption: system.isDefaultBrowser ? "Cra already opens your links" : "Open links and web pages in Cra by default", c: c)
-                }
-                SelectableRow(c: c, checked: system.isInDock || model.addToDock, disabled: system.isInDock,
-                              toggle: { model.addToDock.toggle() }) {
-                    RowTitle(title: "Add Cra to Dock",
-                             caption: system.isInDock ? "Cra is already in your Dock" : "Quick access to Cra whenever you need it", c: c)
                 }
                 SelectableRow(c: c, checked: model.launchAtLogin, toggle: { model.launchAtLogin.toggle() }) {
                     RowTitle(title: "Open Cra at login", caption: "Automatically open Cra when you sign in", c: c)
@@ -155,19 +154,15 @@ private struct SourceStep: View {
                        subtitle: "Import once and stay in your flow. Your spaces, tabs, folders and extensions come with you.", c: c)
             let cols = [GridItem(.fixed(ImportMetrics.card.width), spacing: ImportMetrics.gap),
                         GridItem(.fixed(ImportMetrics.card.width))]
-            // Three rows of cards fit; more browsers scroll under a soft edge.
-            ScrollView {
+            // Three rows of cards fit, and a fourth shows its top past the soft edge, so the list reads as one that
+            // scrolls (#1917).
+            ImportList(bottom: 8, rise: ImportMetrics.sourceListRise) {
                 LazyVGrid(columns: cols, alignment: .leading, spacing: ImportMetrics.gap) {
                     ForEach(model.listedSources) { s in
                         BrowserCard(source: s, model: model, c: c)
                     }
                 }
-                .padding(.vertical, 8)
             }
-            .scrollIndicators(.never)
-            .frame(width: ImportMetrics.columnWidth, height: ImportMetrics.listHeight + 8, alignment: .topLeading)
-            .mask(ScrollFade())
-            .offset(y: ImportMetrics.listTop - 8)
             if model.needsFullDiskAccess, let name = model.source?.rawValue {
                 Text("macOS keeps \(name)'s data from other apps. Turn on Cra in Full Disk Access, then come back here. If Cra is already on, quit and reopen Cra.")
                     .font(.system(size: 12)).foregroundStyle(c.body)
@@ -210,7 +205,7 @@ private struct SpacesStep: View {
             StepHeader(title: "Select spaces to import",
                        subtitle: model.source?.kind == .bookmarksFile ? "Your bookmarks come over as one space, with their folders."
                            : "We'll import your \(name) spaces, tabs, and folders to Cra.", c: c)
-            ScrollView {
+            ImportList {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(Array((plan?.spaces ?? []).enumerated()), id: \.offset) { i, sp in
                         SelectableRow(c: c, checked: model.selectedSpaces.contains(i),
@@ -249,12 +244,7 @@ private struct SpacesStep: View {
                         }
                     }
                 }
-                .padding(.bottom, 12)
             }
-            .scrollIndicators(.never)
-            .frame(width: ImportMetrics.columnWidth, height: ImportMetrics.listHeight + 12)
-            .mask(ScrollFade())
-            .offset(y: ImportMetrics.listTop - 8)
             PrimaryButton(title: "Continue", c: c, enabled: model.hasAnythingSelected) { model.continueFromSpaces() }
                 .offset(x: -1, y: ImportMetrics.buttonTop)
         }
@@ -269,7 +259,7 @@ private struct ExtensionsStep: View {
             BackLink(c: c) { model.go(.spaces) }
             StepHeader(title: "Import your extensions",
                        subtitle: "Pick your essentials. You can always add more extensions later as you settle in with Cra.", c: c)
-            ScrollView {
+            ImportList {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(model.extensions) { e in
                         let installed = ExtensionStore.isInstalled(id: e.id)
@@ -284,12 +274,7 @@ private struct ExtensionsStep: View {
                         }
                     }
                 }
-                .padding(.bottom, 12)
             }
-            .scrollIndicators(.never)
-            .frame(width: ImportMetrics.columnWidth, height: ImportMetrics.listHeight + 12)
-            .mask(ScrollFade())
-            .offset(y: ImportMetrics.listTop - 8)
             HStack(spacing: 6) {
                 SecondaryButton(title: "Skip", c: c) { model.startImport(withExtensions: false) }
                     .frame(width: 146)
@@ -354,17 +339,6 @@ private struct ProgressStep: View {
 }
 
 // MARK: - Controls
-
-/// Soft top and bottom edges on the scrolling lists.
-struct ScrollFade: View {
-    var body: some View {
-        VStack(spacing: 0) {
-            LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: 8)
-            Color.black
-            LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom).frame(height: 16)
-        }
-    }
-}
 
 /// Dia's ImportBrowserItemView: logo, name, radio; the selected card shows how
 /// many spaces will come over, which opens the space picker.

@@ -20,6 +20,19 @@ import Testing
         #expect(FloatingSidebarKeepOut(siteControlsOpen: true).staysOut(now: now))
     }
 
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1487")) func aPopoverFromItKeepsIt() {
+        // Change Space Icon…'s picker is 272 pt wide over a 264 pt sidebar: its right part lies past the leave line.
+        #expect(FloatingSidebarKeepOut(panelFrame: panel, popoverOpen: true).staysOut(now: now))
+        #expect(!FloatingSidebarKeepOut(panelFrame: panel, popoverOpen: false).staysOut(now: now), "closed, the pointer decides")
+    }
+
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1519")) func aSheetOnItsWindowKeepsIt() {
+        // Arc 1.176 (the reporter's capture on #1519): Delete Live Folder's confirmation is up, the pointer is over the
+        // page, and the floating sidebar is still out under the dim.
+        #expect(FloatingSidebarKeepOut(panelFrame: panel, sheetOpen: true).staysOut(now: now))
+        #expect(!FloatingSidebarKeepOut(panelFrame: panel, sheetOpen: false).staysOut(now: now), "answered, the pointer decides")
+    }
+
     @Test(.bug("https://github.com/VictorKildahl/cra/issues/531")) func waitsForThePopupItAskedFor() {
         let awaited = FloatingSidebarKeepOut(panelFrame: panel, popupAwaitedUntil: now.addingTimeInterval(FloatingSidebarKeepOut.popupWait))
         #expect(awaited.staysOut(now: now))
@@ -125,5 +138,19 @@ import Testing
         #expect(!FloatingSidebarKeepOut.revealEnds(by: .click(CGPoint(x: 120, y: 400)), openedByKey: true, panelFrame: panel))
         #expect(!FloatingSidebarKeepOut.revealEnds(by: .escape, openedByKey: false, panelFrame: panel))
         #expect(!FloatingSidebarKeepOut.revealEnds(by: .click(CGPoint(x: 700, y: 400)), openedByKey: false, panelFrame: panel))
+    }
+
+    /// With the sidebar drawn in the browser window, Change Space Icon…'s picker hangs from the window, not the sidebar's
+    /// own panel: one over the sidebar's frame keeps it out as the panel's did (#1487). A popover elsewhere in the window
+    /// (the toolbar's) doesn't.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1487")) func aPopoverFromTheWindowOverTheSidebarKeepsItOut() {
+        let panel = CGRect(x: 10, y: 10, width: 260, height: 800)
+        let picker = CGRect(x: 200, y: 500, width: 320, height: 280)
+        let toolbar = CGRect(x: 900, y: 700, width: 300, height: 200)
+        #expect(FloatingSidebarKeepOut.popoverHangs(fromPanel: [], fromWindow: [picker], panelFrame: panel))
+        #expect(!FloatingSidebarKeepOut.popoverHangs(fromPanel: [], fromWindow: [toolbar], panelFrame: panel))
+        #expect(FloatingSidebarKeepOut.popoverHangs(fromPanel: [toolbar], fromWindow: [], panelFrame: panel), "the panel's own, wherever")
+        #expect(!FloatingSidebarKeepOut.popoverHangs(fromPanel: [], fromWindow: [picker], panelFrame: nil))
+        #expect(!FloatingSidebarKeepOut.popoverHangs(fromPanel: [], fromWindow: [], panelFrame: panel))
     }
 }

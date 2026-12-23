@@ -5,8 +5,9 @@ to come back to from a refused address (PlainHTTPTests), two pages to swipe Back
 (PageGestureTests), links and a script redirect to other
 apps' addresses (ExternalLinkTests), a page naming two icons (TabSwitcherIconTests), a long page
 with a link to a short one and a two-tone page for the bottom bar's tests (CollapseBottomBarTests,
-PageUnderBarTests) and, given a certificate, the same pages over HTTPS with that certificate,
-which the simulator can't verify (CertificateTests). No external requests."""
+PageUnderBarTests), a page that asks for the location (LocationTests) and, given a certificate, the same pages over HTTPS with that certificate,
+which the simulator can't verify (CertificateTests). `--second-port` serves the same pages over
+plain HTTP on another port; /port names its port (RecentTabsTests). No external requests."""
 import argparse
 import html
 import struct
@@ -70,7 +71,9 @@ class PopupHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         url = urlsplit(self.path)
-        if url.path == '/source':
+        if url.path == '/port':
+            self.page(f'<title>Port {self.server.server_port}</title><h1>Port {self.server.server_port}</h1>')
+        elif url.path == '/source':
             private = parse_qs(url.query).get('private') == ['1']
             mode = 'private' if private else 'normal'
             title = 'Private Popup Source' if private else 'Popup Source'
@@ -161,10 +164,43 @@ function createPasskey() {
             self.page('<link rel="apple-touch-icon" sizes="180x180" href="/icon-shapes/touch.png">'
                       '<link rel="icon" sizes="32x32" href="/icon-shapes/triangle.png">'
                       '<title>Icon Shapes</title><h1>Icon Shapes</h1>')
+        elif url.path == '/private-traces':
+            # All a site can leave behind, for IncognitoTests.testAnIncognitoTabWritesNothingToDisk: an icon, a cookie
+            # kept a day, and local storage.
+            self.page('<link rel="icon" sizes="32x32" href="/icon-shapes/triangle.png"><title>Private Traces</title>'
+                      '<h1>Private Traces</h1><script>localStorage.setItem("trace", location.host)</script>'
+                      '<a href="/private-traces/file" style="font-size:40px">Get file</a>',
+                      cookie='privateTrace=1; Path=/; Max-Age=86400')
+        elif url.path == '/private-traces/file':
+            # A download from the private page: its bytes and name don't name the site, so only a list of where it
+            # came from would.
+            encoded = b'a private file'
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/plain')
+            self.send_header('Content-Disposition', 'attachment; filename="private-file.txt"')
+            self.send_header('Content-Length', str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
         elif url.path == '/icon-shapes/touch.png':
             self.image(square_png(180, (20, 80, 230)))
         elif url.path == '/icon-shapes/triangle.png':
             self.image(triangle_png())
+        elif url.path == '/location':
+            # A page that asks for the location on a tap and goes to /located with the answer, a new page
+            # XCUITest reads afresh (LocationTests, #1241). 127.0.0.1 is a secure context, as geolocation needs.
+            self.page('''<title>Location Fixture</title><h1>Location Fixture</h1>
+<button id="ask" onclick="ask()">Use my location</button>
+<script>
+function ask() {
+  navigator.geolocation.getCurrentPosition(
+    p => location.href = '/located?answer=position',
+    e => location.href = '/located?answer=error' + e.code,
+    {timeout: 15000});
+}
+</script>''')
+        elif url.path == '/located':
+            answer = html.escape(parse_qs(url.query).get('answer', ['none'])[0])
+            self.page(f'<title>Located</title><h1>Location {answer}</h1>')
         elif url.path == '/plain':
             # A plain-http page (PlainHTTPTests), opened by a domain name: iOS's App Transport
             # Security lets IP addresses and plain `localhost` through, but not `cra.localhost`.
@@ -204,6 +240,19 @@ function createPasskey() {
             self.page('<title>Long Article</title><h1>Long Article</h1>'
                       + ''.join('<p>Paragraph %d of a long article, with enough words to take a few lines on a phone.</p>' % n
                                 for n in range(1, 121)))
+        elif url.path == '/consent-locked':
+            # A long article behind a Sourcepoint consent banner, as The Guardian's: while its message shows,
+            # Sourcepoint marks the root and the page can't scroll. Block Cookie Banners hides the banner and has to
+            # give scrolling back (#1466).
+            self.page('<title>Consent Locked</title>'
+                      '<style>html.sp-message-open{overflow:hidden}'
+                      'html.sp-message-open body{overflow:hidden;position:fixed;width:100%}</style>'
+                      '<script>document.documentElement.className="sp-message-open"</script>'
+                      '<div id="sp_message_container_1" style="position:fixed;inset:0;z-index:9;background:white">'
+                      'Consent Banner: we use cookies</div>'
+                      '<h1>Consent Locked</h1>'
+                      + ''.join('<p>Paragraph %d of a locked article, with enough words to take a few lines on a phone.</p>' % n
+                                for n in range(1, 121)))
         elif url.path == '/before-refused':
             # A page to come back to from the error page of an address WebKit refuses (port 1).
             self.page('<title>Before Refused</title><h1>Before Refused</h1>')
@@ -225,6 +274,19 @@ function createPasskey() {
                       "<script>if (/Version\\/.* Safari\\//.test(navigator.userAgent)) {"
                       " document.getElementById('seen').textContent = 'Seen as Safari'; }"
                       " else { setTimeout(() => { location.href = 'x-safari-https://127.0.0.1/in-app-check'; }, 300); }</script>")
+        elif url.path == '/in-app-browser-check':
+            # alphaxiv.org's sign-in check (#1186), as its page runs it: an iPhone WebKit user agent
+            # without "safari/", or with an app's mark, is an embedded/in-app browser, and the page
+            # turns off Sign in with Google and Apple.
+            self.page('<title>Sign-In Check</title><h1>Sign-In Check</h1><p id="seen">Checking</p>'
+                      "<script>const ua = navigator.userAgent.toLowerCase();"
+                      " const marks = ['; wv', 'bytedancewebview', 'discord', 'electron/', 'fban', 'fbav', 'fb_iab',"
+                      " 'instagram', 'kakaotalk', 'line/', 'linkedinapp', 'micromessenger', 'pinterest', 'reddit',"
+                      " 'slack', 'snapchat', 'telegram', 'tiktok', 'twitter', 'whatsapp'];"
+                      " const inApp = marks.some(m => ua.includes(m)) ||"
+                      " (/\\b(?:iphone|ipad|ipod)\\b/.test(ua) && ua.includes('applewebkit') && !ua.includes('safari/'));"
+                      " document.getElementById('seen').textContent = inApp ? 'Sign-in unavailable in an in-app browser'"
+                      " : 'Sign in with Google available';</script>")
         elif url.path == '/cra-570/list.txt':
             # A block list in Adblock Plus syntax (BlockingTests, #570): a path rule for a script on
             # a host no list has, a hiding rule, and a scriptlet Cra can't run.
@@ -271,7 +333,12 @@ if __name__ == '__main__':
     parser.add_argument('--tls-cert', help='a self-signed certificate (PEM) to serve HTTPS with')
     parser.add_argument('--tls-key', help="that certificate's private key (PEM)")
     parser.add_argument('--tls-port', type=int, default=18766)
+    parser.add_argument('--second-port', type=int, help='another plain-HTTP fixture port')
     options = parser.parse_args()
+    if options.second_port is not None:
+        second = ThreadingHTTPServer(('127.0.0.1', options.second_port), PopupHandler)
+        threading.Thread(target=second.serve_forever, daemon=True).start()
+        print(f'Second fixtures: http://127.0.0.1:{second.server_port}', flush=True)
     if options.tls_cert:
         secure = ThreadingHTTPServer(('127.0.0.1', options.tls_port), PopupHandler)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

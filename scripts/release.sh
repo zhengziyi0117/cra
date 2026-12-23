@@ -18,13 +18,8 @@ ARCHS="${CRA_ARCHS:-arm64}"
 
 # A release ships an engine with every security fix Chrome stable has shipped: Chromium fixes security bugs only in
 # its newest builds. CRA_ALLOW_OLD_ENGINE=1 ships the pinned one anyway (an urgent fix while the new engine
-# is still building); say so in the release notes. CRA_ENGINE=cef releases on CEF, with CEF's check.
-if [ "${CRA_ENGINE:-chromium}" = cef ]; then
-  if [ "${CRA_ALLOW_OLD_CEF:-}" != 1 ]; then
-    scripts/check-cef-update.sh --check ||
-      { echo "Release stopped: CEF is behind (CRA_ALLOW_OLD_CEF=1 to ship it anyway)" >&2; exit 1; }
-  fi
-elif [ "${CRA_ALLOW_OLD_ENGINE:-}" != 1 ]; then
+# is still building); say so in the release notes.
+if [ "${CRA_ALLOW_OLD_ENGINE:-}" != 1 ]; then
   scripts/check-engine-update.sh --check ||
     { echo "Release stopped: the engine lacks Chrome stable's security fixes (CRA_ALLOW_OLD_ENGINE=1 to ship it anyway)" >&2; exit 1; }
 fi
@@ -51,6 +46,12 @@ for ARCH in $ARCHS; do
     SUFFIX="$(scripts/asset-suffix.sh "$APP")"
   else
     CRA_ARCH="$ARCH" scripts/build.sh release
+    # A signed release claims Touch ID and iCloud Keychain passkeys and iCloud sync, as its profile grants, before
+    # Apple sees it. CRA_SKIP_ENTITLEMENTS="<why>" releases without them; say why in the notes.
+    if [ "$IDENTITY" != "-" ] && [ -z "${CRA_SKIP_ENTITLEMENTS:-}" ]; then
+      scripts/check-entitlements.sh "$APP" ||
+        { echo "Release stopped (CRA_SKIP_ENTITLEMENTS=\"<why>\" to release anyway)" >&2; exit 1; }
+    fi
     SUFFIX="$(scripts/asset-suffix.sh "$APP")"
     rm -f "build/dist/Cra$SUFFIX.dmg.submission"
     # The DMG holds the app as signed; its notarization covers both, and notarize-dist.sh packs it again stapled.
@@ -133,8 +134,11 @@ for ARCH in $ARCHS; do
     fi
   fi
   # Installed copies update from the zip; the appcast must sign the final one.
+  # A resumed run may have patches left from an earlier attempt.
+  rm -f "build/dist/Cra$SUFFIX-from-"*.delta
+  # Fork: full updates only, unless CRA_DELTA_PREV_APPS names old apps (scripts/delta-bases.sh knows upstream's releases).
   scripts/appcast.sh "build/dist/Cra$SUFFIX.zip" "$APP" "${CRA_RELEASE_NOTES:-}"
 done
-(cd build/dist && shasum -a 256 Cra*.zip Cra*.dmg > SHA256SUMS.txt)
+(cd build/dist && shopt -s nullglob && shasum -a 256 Cra*.zip Cra*.dmg Cra*.delta > SHA256SUMS.txt)
 echo "Release artifacts in build/dist:"
 ls -la build/dist

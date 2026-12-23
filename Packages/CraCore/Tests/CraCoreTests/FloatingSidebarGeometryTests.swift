@@ -20,10 +20,19 @@ struct FloatingSidebarGeometryTests {
         #expect(!FloatingSidebarGeometry.shouldReveal(at: CGPoint(x: 22, y: 890.1), in: bounds))
     }
 
-    @Test func itComesOutOverAFullscreenPage() {
+    /// Over a video in full screen in the window too, as Arc 1.172.1 (#315); reported as unintended in #1547, kept.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/315"), .bug("https://github.com/VictorKildahl/cra/issues/1547"))
+    func itComesOutOverAFullscreenPage() {
         #expect(FloatingSidebarGeometry.mayReveal(sidebarShown: false, pageFullscreen: false))
         #expect(FloatingSidebarGeometry.mayReveal(sidebarShown: true, pageFullscreen: true))
         #expect(!FloatingSidebarGeometry.mayReveal(sidebarShown: true, pageFullscreen: false))
+    }
+
+    /// Capture (⇧⌘2) up over the page: a selection dragged to the edge leaves the hidden sidebar in.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1583"))
+    func captureKeepsThePointerFromBringingItOut() {
+        #expect(!FloatingSidebarGeometry.pointerMayReveal(capturing: true))
+        #expect(FloatingSidebarGeometry.pointerMayReveal(capturing: false))
     }
 
     /// Arc 1.172.2, a 264 pt sidebar: out with the pointer 250 pt left of the window, not at 270,
@@ -147,7 +156,40 @@ struct FloatingSidebarGeometryTests {
         #expect(!again)
     }
 
-    // MARK: Past the edge (#350)
+    /// The wait says when it ends, so the sidebar can look then and not at its timer's next look, up to ~43 ms
+    /// later for a pointer resting in the strip; a look at that very time ends it.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1229"))
+    func theStripsWaitSaysWhenItEnds() {
+        var dwell = FloatingSidebarRevealDwell()
+        #expect(dwell.due == nil, "no wait before the pointer reaches the strip")
+        let arrived = dwell.sample(inStrip: true, at: 10.03)
+        #expect(!arrived)
+        let due = dwell.due
+        #expect(due == 10.03 + FloatingSidebarGeometry.revealDwell)
+        let later = dwell.sample(inStrip: true, at: 10.08)
+        #expect(!later)
+        #expect(dwell.due == due, "samples in the strip don't move the end")
+        let onTime = dwell.sample(inStrip: true, at: due!)
+        #expect(onTime, "a look at the time it gave ends the wait")
+        _ = dwell.sample(inStrip: false, at: 10.2)
+        #expect(dwell.due == nil, "leaving the strip ends the wait")
+    }
+
+    /// Settings ▸ General ▸ "Show the hidden sidebar without waiting" (not in Arc, off by default): no wait in the strip, so
+    /// the first look there brings the sidebar out; off keeps Arc's 0.1 s.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1229"))
+    func theSettingTakesAwayTheStripsWait() {
+        #expect(FloatingSidebarGeometry.revealWait(atOnce: false) == FloatingSidebarGeometry.revealDwell)
+        #expect(FloatingSidebarGeometry.revealWait(atOnce: true) == 0)
+        #expect(AppSettings().revealHiddenSidebarAtOnce == false, "off by default, as in Arc")
+        var dwell = FloatingSidebarRevealDwell()
+        dwell.wait = FloatingSidebarGeometry.revealWait(atOnce: true)
+        let away = dwell.sample(inStrip: false, at: 10)
+        #expect(!away, "nothing comes out away from the strip")
+        let arrived = dwell.sample(inStrip: true, at: 10.03)
+        #expect(arrived, "the first look in the strip brings it out")
+    }
+
 
     private func run(_ samples: [(x: CGFloat, y: CGFloat, t: Double)], sidebarWidth: CGFloat = 264) -> [FloatingSidebarOffEdge.Step] {
         var off = FloatingSidebarOffEdge()
@@ -208,5 +250,33 @@ struct FloatingSidebarGeometryTests {
         off.reset()
         let besideTheWindow = off.sample(CGPoint(x: -80, y: 400), in: bounds, sidebarWidth: 264, at: 0.03)
         #expect(overThePage == .away && besideTheWindow == .away)
+    }
+
+    /// In full screen a hand that brings the pointer to the edge slowly brings the sidebar out as a quick one does, 0.1 s
+    /// after it reaches the 5 pt strip, and one that stops 6 pt or more in brings nothing out: Arc 1.178.1 in full screen
+    /// with its sidebar hidden (18 Dec 2026, pointer driven 1 pt every 60 ms and 0.5 pt every 80 ms to the edge, and to
+    /// rest at 3, 5, 6, 8, 10, 12 and 20 pt) came out at 0, 3 and 5 pt and never from 6 pt on. Cra 1.0.2 did the same on
+    /// the same moves, 101–102 ms after the strip (#2001).
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/2001"), arguments: [(1.0, 0.06, 0.0), (0.5, 0.08, 0.0), (1.0, 0.06, 3.0),
+                                                                            (1.0, 0.06, 5.0), (1.0, 0.06, 6.0), (1.0, 0.06, 8.0)])
+    func inFullScreenASlowApproachComesOutAsArcs(step: Double, every: Double, stopsAt: Double) {
+        let screen = CGRect(x: 0, y: 0, width: 1728, height: 1084)
+        var dwell = FloatingSidebarRevealDwell()
+        dwell.wait = FloatingSidebarGeometry.revealWait(atOnce: false)
+        var t = 0.0, x = 40.0, enteredStrip: Double?, cameOut: Double?
+        func look() {
+            let inStrip = FloatingSidebarGeometry.shouldReveal(at: CGPoint(x: x, y: 617), in: screen, edgeToEdge: true)
+            if inStrip, enteredStrip == nil { enteredStrip = t }
+            if dwell.sample(inStrip: inStrip, at: t), cameOut == nil { cameOut = t }
+        }
+        while x > stopsAt { look(); t += every; x = max(stopsAt, x - step) }
+        // Then it rests there for 1.5 s, looked at 30 times a second.
+        for _ in 0..<45 { look(); t += 1.0 / 30 }
+        if stopsAt <= 5 {
+            let out = try! #require(cameOut), entered = try! #require(enteredStrip)
+            #expect(out - entered >= 0.1 && out - entered < 0.1 + every + 0.001, "out \(out - entered) s after the strip")
+        } else {
+            #expect(cameOut == nil, "resting \(stopsAt) pt in brings nothing out, as in Arc")
+        }
     }
 }

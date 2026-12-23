@@ -10,26 +10,56 @@ import Observation
 @MainActor
 @Observable
 final class LiveFolderManager {
-    static let shared = LiveFolderManager()
     @ObservationIgnored private weak var store: SidebarStore?
+
     /// Folders with a refresh in flight; their refresh button spins.
     private(set) var refreshing: Set<UUID> = []
+
     /// Groups (repositories, projects) in each folder's last results plus the hidden ones: the folder
     /// menu's list (Arc: "This list is generated based on your currently active pull requests.").
     private(set) var repositories: [UUID: [String]] = [:]
+
     /// Why each folder's last plugin call failed, also written to cra.log (and so to Export Diagnostics).
     private(set) var diagnostics: [UUID: String] = [:]
+
     /// Folders whose filters, profile or server changed while a refresh was out: they refresh again
     /// once it's back (its answer is for the old settings and is dropped).
     @ObservationIgnored private var pendingRefresh: Set<UUID> = []
+
     @ObservationIgnored private var timer: ScheduledWork?
+
+    @ObservationIgnored private var observers: [NSObjectProtocol] = []
+
+    @ObservationIgnored var isAppActive: @MainActor () -> Bool = { NSApp?.isActive ?? false }
+
     /// The last address each tab reported, to tell what a page came from.
     @ObservationIgnored private var lastURL: [UUID: String] = [:]
+
     /// A page on a folder's service loaded while it waits for a sign-in: refresh once pages have settled.
     @ObservationIgnored private var signInChecks: [UUID: DispatchWorkItem] = [:]
 
-    static let checksChanged = Notification.Name("LiveFolderChecksChanged")
     @ObservationIgnored private var checksCaches: [String: PullRequestChecksCache] = [:]
+
+    private struct RefreshKey: Hashable {
+        var pluginID: String
+        var profile: String?
+        var settings: [String: String]
+        var filters: [String]
+        var state: [String: String]
+        var groups: [String]
+    }
+
+    /// Deduplicates concurrent refreshes for folders sharing the same plugin, profile, settings, filters and state.
+    @ObservationIgnored private var inFlightRefreshes: [RefreshKey: Task<LiveFolderPluginSnapshot, Error>] = [:]
+
+    /// Consecutive unchanged retry count per folder for exponential backoff on persistent SSO/error retries.
+    @ObservationIgnored private var consecutiveRetries: [UUID: Int] = [:]
+}
+
+extension LiveFolderManager {
+    static let shared = LiveFolderManager()
+
+    static let checksChanged = Notification.Name("LiveFolderChecksChanged")
 
     func pullRequestItem(for tab: UUID) -> LiveFolderPluginItem? {
         guard let store, let url = store.item(tab)?.tab?.liveItemURL,
@@ -83,11 +113,14 @@ final class LiveFolderManager {
 
     /// Dia's github-live-folder-min-refresh-interval-seconds (120 in its flag cache, 27 Oct 2026).
     nonisolated static let refreshInterval: TimeInterval = 120
+
     /// Dia's github-live-folder-post-merge/-post-review-retention-seconds (120 each): an item
     /// that left the results stays this long before its tab goes.
     nonisolated static let retention: TimeInterval = 120
+
     /// Arc's requestedTooSoon: clicks on refresh closer together than this do nothing.
     static let minimumInterval: TimeInterval = 10
+
     /// A folder that failed or waits for a sign-in tries again this often (a Mac waking up has no
     /// network for a moment; an SSO session renews as soon as a GitHub page is opened).
     nonisolated static let retryInterval: TimeInterval = 30
@@ -98,14 +131,27 @@ final class LiveFolderManager {
             self?.repositories[id] = nil
             self?.refresh(id, force: true)
         }
-        timer = store.clock.every(15) { [weak self] in
-            self?.store?.expireLiveItems(olderThan: Self.retention)
-            self?.refreshStale()
-        }
-        // Dia's windowFocus trigger. App activation makes a window key too.
-        NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.refreshStale() }
-        }
+        store.onChange.append { [weak self] in self?.updateTimer() }
+        observers.forEach(NotificationCenter.default.removeObserver)
+        let nc = NotificationCenter.default
+        observers = [
+            nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.updateTimer(active: true)
+                    self.store?.expireLiveItems(olderThan: Self.retention)
+                    self.refreshStale()
+                }
+            },
+            nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateTimer(active: false) }
+            },
+            // Dia's windowFocus trigger. App activation makes a window key too.
+            nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.refreshStale() }
+            },
+        ]
+        updateTimer()
         Task {
             await LiveFolderPluginStore.shared.reload()
             await migrateFolders()
@@ -113,24 +159,46 @@ final class LiveFolderManager {
         }
     }
 
+    func stop() {
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers.removeAll()
+        timer?.cancel()
+        timer = nil
+    }
+
+    func updateTimer(active: Bool? = nil) {
+        let shouldRun = (active ?? isAppActive()) && store?.liveFolders.isEmpty == false
+        if shouldRun {
+            guard timer == nil, let store else { return }
+            timer = store.clock.every(15) { [weak self] in
+                guard let self, self.isAppActive() else { return }
+                self.store?.expireLiveItems(olderThan: Self.retention)
+                self.refreshStale()
+            }
+        } else {
+            timer?.cancel()
+            timer = nil
+        }
+    }
+
     /// Dia waits for an active window (LiveDataRefreshSkipReason.waitingForActiveWindow): nothing
     /// is fetched while Cra is in the background.
     func refreshStale(olderThan age: TimeInterval = refreshInterval) {
-        guard NSApp.isActive, LiveFolderPluginStore.shared.loaded, let store else { return }
+        guard isAppActive(), LiveFolderPluginStore.shared.loaded, let store else { return }
         for folder in store.liveFolders {
             guard let live = folder.liveFolder else { continue }
             let defaultInterval = live.plugin.flatMap { LiveFolderPluginStore.shared.entries[$0.id]?.presentation.defaultRefreshInterval } ?? age
-            if live.isRefreshDue(now: store.clock.now, defaultInterval: defaultInterval, retryInterval: Self.retryInterval) {
+            let retries = consecutiveRetries[folder.id] ?? 0
+            let backedOffRetry = min(Self.retryInterval * pow(2.0, Double(min(retries, 4))), 300)
+            if live.isRefreshDue(now: store.clock.now, defaultInterval: defaultInterval, retryInterval: backedOffRetry) {
                 refresh(folder.id)
             }
         }
     }
 
     /// The service asked for a sign-in, or the plugin's last answer holds some items back until one
-    /// (GitHub: SSO for an organization).
-    nonisolated static func needsSignIn(_ live: LiveFolderData) -> Bool {
-        live.lastError == .notSignedIn || live.plugin?.snapshot?.warning != nil
-    }
+    /// (GitHub: SSO for an organization, unless its switch is off).
+    nonisolated static func needsSignIn(_ live: LiveFolderData) -> Bool { live.waitsForSignIn }
 
     private struct Migration: Decodable {
         var settings: [String: String]
@@ -215,40 +283,69 @@ final class LiveFolderManager {
               let entry = LiveFolderPluginStore.shared.entries[configuration.id], let context = store.liveRequestContext(id) else { return }
         if refreshing.contains(id) { if force { pendingRefresh.insert(id) }; return }
         if !force, let last = live.lastFetch, store.clock.now.timeIntervalSince(last) < Self.minimumInterval, live.lastError == nil { return }
+        if force { consecutiveRetries[id] = 0 }
         refreshing.insert(id)
         let profile = store.profilePath(item: id)
+        let groups = store.liveRepositories(id)
+        let key = RefreshKey(pluginID: configuration.id, profile: profile, settings: configuration.settings,
+                             filters: configuration.filters, state: configuration.state, groups: groups)
         Task {
             defer {
                 refreshing.remove(id)
                 if pendingRefresh.remove(id) != nil { refresh(id, force: true) }
             }
             do {
-                var metadata = configuration
-                try await updateSignIn(&metadata, entry: entry)
-                guard acceptsResponse(id, context: context) else { return }
-                store.updateLiveFolder(id) { current in
-                    current.plugin?.signIn = metadata.signIn
-                    current.plugin?.signInWarning = metadata.signInWarning
-                    current.plugin?.emptyText = metadata.emptyText
-                    current.plugin?.failureText = metadata.failureText
-                    current.plugin?.failureURL = metadata.failureURL
-                    current.plugin?.instanceLabel = metadata.instanceLabel
-                    current.plugin?.detailLabel = metadata.detailLabel
+                if configuration.readsSignIn(force: force) {
+                    var metadata = configuration
+                    try await updateSignIn(&metadata, entry: entry)
+                    guard acceptsResponse(id, context: context) else { return }
+                    store.updateLiveFolder(id) { current in
+                        current.plugin?.signIn = metadata.signIn
+                        current.plugin?.signInWarning = metadata.signInWarning
+                        current.plugin?.emptyText = metadata.emptyText
+                        current.plugin?.failureText = metadata.failureText
+                        current.plugin?.failureURL = metadata.failureURL
+                        current.plugin?.instanceLabel = metadata.instanceLabel
+                        current.plugin?.detailLabel = metadata.detailLabel
+                    }
                 }
-                var input = try JSONSerialization.jsonObject(with: JSONEncoder().encode(configuration)) as! [String: Any]
-                input["groups"] = store.liveRepositories(id)
-                let data = try await LiveFolderPluginStore.shared.invoke(entry.package, method: "refresh",
-                    input: JSONSerialization.data(withJSONObject: input),
-                    origins: configuration.sessionOrigins.map { try LiveFolderSessionOrigin($0) }, profile: profile,
-                    isCurrent: { store.liveRequestContext(id) == context })
+                let snapshotTask: Task<LiveFolderPluginSnapshot, Error>
+                if !force, let existing = inFlightRefreshes[key] {
+                    snapshotTask = existing
+                } else {
+                    let task = Task<LiveFolderPluginSnapshot, Error> {
+                        var input = try JSONSerialization.jsonObject(with: JSONEncoder().encode(configuration)) as! [String: Any]
+                        input["groups"] = groups
+                        let data = try await LiveFolderPluginStore.shared.invoke(entry.package, method: "refresh",
+                            input: JSONSerialization.data(withJSONObject: input),
+                            origins: configuration.sessionOrigins.map { try LiveFolderSessionOrigin($0) }, profile: profile,
+                            isCurrent: { store.liveRequestContext(id) == context })
+                        let decoder = JSONDecoder()
+                        decoder.dateDecodingStrategy = .secondsSince1970
+                        let decoded = try decoder.decode(LiveFolderPluginSnapshot.self, from: data)
+                        try decoded.validate()
+                        return decoded
+                    }
+                    inFlightRefreshes[key] = task
+                    snapshotTask = task
+                }
+                let snapshot: LiveFolderPluginSnapshot
+                do {
+                    snapshot = try await snapshotTask.value
+                    if inFlightRefreshes[key] == snapshotTask { inFlightRefreshes[key] = nil }
+                } catch {
+                    if inFlightRefreshes[key] == snapshotTask { inFlightRefreshes[key] = nil }
+                    throw error
+                }
                 guard acceptsResponse(id, context: context) else { return }
-                let decoder = JSONDecoder()
-                decoder.dateDecodingStrategy = .secondsSince1970
-                let snapshot = try decoder.decode(LiveFolderPluginSnapshot.self, from: data)
-                try snapshot.validate()
                 repositories[id] = store.liveRepositories(id, fetched: snapshot.items.compactMap(\.group))
                 diagnostics[id] = nil
                 store.applyPluginResults(snapshot, to: id, context: context)
+                if store.item(id)?.liveFolder?.waitsForSignIn == true {
+                    consecutiveRetries[id, default: 0] += 1
+                } else {
+                    consecutiveRetries[id] = 0
+                }
                 if let state = snapshot.state, state != configuration.state {
                     var updated = configuration
                     updated.state = state
@@ -273,6 +370,7 @@ final class LiveFolderManager {
                 }
             } catch {
                 guard acceptsResponse(id, context: context) else { return }
+                consecutiveRetries[id, default: 0] += 1
                 note(error, folder: id)
                 let code = error.localizedDescription.replacingOccurrences(of: "Error: ", with: "")
                 store.applyLiveFailure(LiveFolderError(rawValue: code) ?? .unexpectedPage, to: id, context: context)
@@ -314,8 +412,14 @@ final class LiveFolderManager {
         guard previous != url, let store, !store.liveFolders.isEmpty else { return }
         let page = URL(string: url), before = previous.flatMap { URL(string: $0) }
         struct Change: Decodable { var state: [String: String]; var refreshAfter: [Double]; var checkSignIn: Bool }
+        struct PageChangeKey: Hashable {
+            var pluginID: String
+            var settings: [String: String]
+            var state: [String: String]
+        }
+        var grouped: [PageChangeKey: (entry: LiveFolderPluginStore.Entry, config: LiveFolderPluginConfiguration, targets: [(UUID, SidebarStore.LiveRequestContext)])] = [:]
         for folder in store.liveFolders {
-            guard let live = folder.liveFolder, var configuration = live.plugin,
+            guard let live = folder.liveFolder, let configuration = live.plugin,
                   configuration.sessionOrigins.contains(where: { origin in
                       guard let origin = try? LiveFolderSessionOrigin(origin) else { return false }
                       return page.map(origin.permits) == true || before.map(origin.permits) == true
@@ -323,25 +427,40 @@ final class LiveFolderManager {
                   let entry = LiveFolderPluginStore.shared.entries[configuration.id],
                   let context = store.liveRequestContext(folder.id),
                   store.profilePath(item: tab) == store.profilePath(item: folder.id) else { continue }
-            let id = folder.id
+            let key = PageChangeKey(pluginID: configuration.id, settings: configuration.settings, state: configuration.state)
+            if grouped[key] == nil {
+                grouped[key] = (entry, configuration, [(folder.id, context)])
+            } else {
+                grouped[key]?.targets.append((folder.id, context))
+            }
+        }
+        for group in grouped.values {
+            let entry = group.entry
+            var configuration = group.config
+            let targets = group.targets
             Task {
                 do {
                     let input: [String: Any] = ["url": url, "previousURL": previous ?? "", "state": configuration.state, "settings": configuration.settings]
                     let data = try await LiveFolderPluginStore.shared.invoke(entry.package, method: "pageChanged",
                         input: JSONSerialization.data(withJSONObject: input), origins: [], profile: nil)
                     let change = try JSONDecoder().decode(Change.self, from: data)
-                    guard store.liveRequestContext(id) == context else { return }
                     if configuration.state != change.state {
                         configuration.state = change.state
                         try await updateSignIn(&configuration, entry: entry)
-                        guard store.liveRequestContext(id) == context else { return }
-                        store.updateLiveFolder(id) { $0.plugin?.state = configuration.state; $0.plugin?.signIn = configuration.signIn }
+                        for (id, context) in targets where store.liveRequestContext(id) == context {
+                            store.updateLiveFolder(id) { $0.plugin?.state = configuration.state; $0.plugin?.signIn = configuration.signIn }
+                        }
                     }
-                    for delay in change.refreshAfter.filter({ $0.isFinite && $0 >= 0 && $0 <= 300 }).prefix(5) {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self.refresh(id, force: true) }
+                    let delays = change.refreshAfter.filter { $0.isFinite && $0 >= 0 && $0 <= 300 }.prefix(5)
+                    for (id, context) in targets where store.liveRequestContext(id) == context {
+                        for delay in delays {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self.refresh(id, force: true) }
+                        }
+                        if change.checkSignIn { checkSignIn(id) }
                     }
-                    if change.checkSignIn { checkSignIn(id) }
-                } catch { note(error, folder: id) }
+                } catch {
+                    for (id, _) in targets { note(error, folder: id) }
+                }
             }
         }
     }

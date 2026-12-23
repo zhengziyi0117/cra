@@ -21,6 +21,8 @@ extension BrowserViewController {
             reader.alpha = 0
             self.pageContainer.insertSubview(reader, belowSubview: self.pageDim)
             self.readerView = reader
+            // Where no band shows, the bar and the time take Reader's colours while it is up.
+            self.updateStatusBand()
             UIView.animate(withDuration: 0.22) { reader.alpha = 1 }
         }
     }
@@ -28,6 +30,7 @@ extension BrowserViewController {
     func closeReader() {
         guard let reader = readerView else { return }
         readerView = nil
+        updateStatusBand()
         UIView.animate(withDuration: 0.18) { reader.alpha = 0 } completion: { _ in reader.removeFromSuperview() }
     }
 
@@ -63,6 +66,8 @@ extension BrowserViewController {
             host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             host.view.alpha = 0
             self.summaryHost = host
+            self.setNeedsStatusBarAppearanceUpdate()
+            self.traceNewTabDrawer()
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             let present = {
                 self.addChild(host)
@@ -92,11 +97,14 @@ extension BrowserViewController {
             }
             Article.extract(from: page.webView) { article in
                 Task { @MainActor in
-                    let answer = await Summarizer.summarize(title: article?.title ?? model.title, text: article?.text ?? "")
+                    let result = await Summarizer.summarize(title: article?.title ?? model.title, text: article?.text ?? "")
                     withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) {
-                        model.state = answer.map(SummaryModel.State.done) ?? .failed
+                        switch result {
+                        case .success(let answer): model.state = .done(answer)
+                        case .failure(let failure): model.state = .failed(failure)
+                        }
                     }
-                    if answer != nil { UINotificationFeedbackGenerator().notificationOccurred(.success) }
+                    if case .success = result { UINotificationFeedbackGenerator().notificationOccurred(.success) }
                 }
             }
         }
@@ -115,6 +123,8 @@ extension BrowserViewController {
     func closeSummary() {
         guard let host = summaryHost else { return }
         summaryHost = nil
+        setNeedsStatusBarAppearanceUpdate()
+        traceNewTabDrawer()
         pageContainer.transform = Self.summaryCardTransform(in: view.bounds)
         UIView.animate(withDuration: 0.32, delay: 0, usingSpringWithDamping: 0.9, initialSpringVelocity: 0, options: []) {
             host.view.alpha = 0
@@ -188,32 +198,35 @@ extension BrowserViewController {
         case .engine:
             page.load(settings.value.search.searchURL(state.query))
         case .browseForMe:
-            store.update(page.tabID, url: MobileBrowseForMe.tabAddress(query: state.query), title: state.query)
-            browse(for: state.query, in: page)
+            let request = MobileBrowseForMe.Request(query: state.query)
+            store.update(page.tabID, url: MobileBrowseForMe.tabAddress(query: request.query), title: request.query)
+            browse(for: request, in: page)
             updateBrowseToggle()
         }
     }
 
-    func browse(for query: String, in page: WebPage) {
+    func browse(for request: MobileBrowseForMe.Request, in page: WebPage) {
         let id = page.tabID
         let incognito = store.tabs.first { $0.id == id }?.isIncognito ?? false
-        let marker = Self.browseCacheMarker(query)
-        if let saved = savedAnswer(for: id, query: query) {
+        let cacheKey = request.searchQuery
+        let marker = Self.browseCacheMarker(cacheKey)
+        if let saved = savedAnswer(for: id, cacheKey: cacheKey) {
             page.webView.loadHTMLString(saved, baseURL: nil)
             return
         }
         page.isBrowsing = true
-        store.update(id, url: nil, title: query)
-        let loading = BrowseLoadingView(query: query)
+        store.update(id, url: nil, title: request.query)
+        let loading = BrowseLoadingView(query: request.query)
         loading.tabID = id
         loading.frame = pageContainer.bounds
         loading.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         pageContainer.insertSubview(loading, belowSubview: pageDim)
         browseLoading?.removeFromSuperview()
         browseLoading = loading
+        updateStatusBand()
         let engine = settings.value.search
         Task { @MainActor [weak self] in
-            await BrowseForMe.run(query: query, engine: engine) { step in
+            await BrowseForMe.run(request: request, engine: engine) { step in
                 switch step {
                 case .reading(let sites): loading.showReading(sites)
                 case .making: loading.showMaking()
@@ -233,27 +246,33 @@ extension BrowserViewController {
                     }
                     UIView.animate(withDuration: 0.4, delay: 0.25, options: []) { loading.alpha = 0 } completion: { _ in
                         loading.removeFromSuperview()
-                        if self?.browseLoading === loading { self?.browseLoading = nil }
+                        if let self, self.browseLoading === loading {
+                            self.browseLoading = nil
+                            self.updateStatusBand()
+                        }
                     }
-                case .failed:
+                case .failed(let searchQuery):
                     page.isBrowsing = false
-                    page.load(engine.searchURL(query))
+                    page.load(engine.searchURL(searchQuery))
                     UIView.animate(withDuration: 0.3) { loading.alpha = 0 } completion: { _ in
                         loading.removeFromSuperview()
-                        if self?.browseLoading === loading { self?.browseLoading = nil }
+                        if let self, self.browseLoading === loading {
+                            self.browseLoading = nil
+                            self.updateStatusBand()
+                        }
                     }
                 }
             }
         }
     }
 
-    /// `id`'s saved Browse for Me page for `query`. The page names its query on its first line:
+    /// `id`'s saved Browse for Me page for `cacheKey`. The page names its query on its first line:
     /// a tab switched to the engine and back to Browse for Me for another query makes a new page.
     /// Incognito tabs keep none.
-    private func savedAnswer(for id: UUID, query: String) -> String? {
+    private func savedAnswer(for id: UUID, cacheKey: String) -> String? {
         guard store.tabs.first(where: { $0.id == id })?.isIncognito == false,
               let saved = try? String(contentsOf: Self.browseCache(id), encoding: .utf8),
-              saved.hasPrefix(Self.browseCacheMarker(query)) else { return nil }
+              saved.hasPrefix(Self.browseCacheMarker(cacheKey)) else { return nil }
         return saved
     }
 
@@ -266,9 +285,9 @@ extension BrowserViewController {
     /// its picture, for the answer to start only once the tab is shown: the loading screen covers
     /// the page's container, so started for a neighbour it would cover the page on screen.
     func browseWouldStart(for tab: MobileTab) -> Bool {
-        guard let query = MobileBrowseForMe.query(fromTabAddress: tab.url) else { return false }
+        guard let request = MobileBrowseForMe.request(fromTabAddress: tab.url) else { return false }
         if let page = store.existingPage(tab.id), page.webView.url != nil || page.isBrowsing { return false }
-        return savedAnswer(for: tab.id, query: query) == nil
+        return savedAnswer(for: tab.id, cacheKey: request.searchQuery) == nil
     }
 
     // MARK: Pinch to Summarize

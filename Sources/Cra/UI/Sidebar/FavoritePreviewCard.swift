@@ -1,5 +1,5 @@
 import AppKit
-import CraCEF
+import CraEngine
 import SwiftUI
 
 /// Arc's Previews card beside a Gmail, Google Calendar, Linear, Notion, Figma or Confluence
@@ -121,10 +121,21 @@ final class FavoritePreviewCard {
         p.close(animated: animated)
     }
 
+    /// Whether the card hangs from this window, the floating sidebar's: it belongs to the sidebar then, as a folder's
+    /// preview does, and keeps it out while the pointer is on the card (#2157).
+    func hangs(from host: NSWindow?) -> Bool { host != nil && panel?.parent === host }
+
+    /// The window it hangs from went away (the floating sidebar went in): the card goes with it, not back with the
+    /// next reveal (#2157).
+    func hostGoesAway(_ host: NSWindow?) {
+        guard hangs(from: host) else { return }
+        dismiss(animated: false)
+    }
+
     // MARK: Content
 
     private func fetchMail(_ feed: String, profilePath: String?, for tile: NSView) {
-        CraCEFRuntime.fetchURL(feed, headers: nil, profilePath: profilePath) { status, _, _, body in
+        CraEngineRuntime.fetchURL(feed, headers: nil, profilePath: profilePath) { status, _, _, body in
             MainActor.assumeIsolated {
                 // Arc shows its "exhale" card whenever it has no unread mail to list, signed out
                 // included (seen on a space with no Google sign-in, 7 Nov 2026).
@@ -287,6 +298,8 @@ final class FavoritePreviewCard {
     // MARK: Testing
 
     var isShown: Bool { panel != nil }
+    /// The window the shown card hangs from: the floating sidebar's panel while it's out, or the browser window.
+    var hostWindow: NSWindow? { panel?.parent }
 
     /// cra://debug?gmailPreview=<unread>: the card for a sample inbox where Arc's 264 pt sidebar
     /// has its fourth favorite tile.
@@ -430,18 +443,38 @@ final class MeetingReminder {
         let view = AnyView(MeetingReminderView(event: meeting, now: Date(),
                                                join: { [weak self] in self?.close(); LiveCalendarClient.shared.dismiss(meeting); join(url) },
                                                dismiss: { [weak self] in self?.close(); LiveCalendarClient.shared.dismiss(meeting) }))
-        if step == .update, let panel { panel.replace(view); return }
+        if step == .update, let panel {
+            panel.replace(view)
+            Self.hang(panel, beside: tile, in: window)
+            return
+        }
         close()
         let p = PreviewPanel(content: view)
-        let t = window.convertToScreen(tile.convert(tile.bounds, to: nil))
-        p.place(cardTopLeft: NSPoint(x: window.sidebarSide.cardMinX(beside: t, gap: -4, width: p.cardFrame.width), y: t.minY + 3.5))
-        window.addChildWindow(p, ordered: .above)
+        Self.hang(p, beside: tile, in: window)
         p.open()
         panel = p
         shown = CalendarPreview.key(meeting)
         owner = tile
         opened += 1
         CraLog.note("meeting link shown: \(meeting.title)")
+    }
+
+    /// The card beside `tile`, on the window the tile is in now. The tile goes from the docked sidebar into the
+    /// floating one and back (⌘S, the pointer at the edge), each its own window: a card left on the other window
+    /// hung where the tile had been, or hid with the floating sidebar and stayed hidden (#1983).
+    private static func hang(_ panel: PreviewPanel, beside tile: NSView, in window: NSWindow) {
+        let t = window.convertToScreen(tile.convert(tile.bounds, to: nil))
+        panel.place(cardTopLeft: NSPoint(x: window.sidebarSide.cardMinX(beside: t, gap: -4, width: panel.cardFrame.width), y: t.minY + 3.5))
+        guard panel.parent !== window else { return }
+        panel.parent?.removeChildWindow(panel)
+        window.addChildWindow(panel, ordered: .above)
+        panel.order(.above, relativeTo: window.windowNumber)
+    }
+
+    /// The tile that put the card up went into another window: the card follows it now, not at the next tick.
+    func tileMoved(_ tile: NSView, refresh: () -> Void) {
+        guard owner === tile, panel != nil else { return }
+        refresh()
     }
 
     func close() {
@@ -453,6 +486,17 @@ final class MeetingReminder {
 
     /// cra://debug?meetingCard (#758): "shown=<0|1> visible=<0|1> opened=<n>", n the cards put up so far.
     var debugState: String { "shown=\(shown == nil ? 0 : 1) visible=\(panel?.isVisible == true ? 1 : 0) opened=\(opened)" }
+    /// " card=<minX>…<maxX> tile=<minX>…<maxX> window=<minX>…<maxX> beside=<0|1>" in screen points, after debugState's line,
+    /// while a card is up (#1983).
+    var debugPlace: String {
+        guard let panel, let tile = owner, let window = tile.window else { return "" }
+        let c = panel.cardFrame, t = window.convertToScreen(tile.convert(tile.bounds, to: nil)), w = window.frame
+        func r(_ a: CGFloat, _ b: CGFloat) -> String { "\(Int(a.rounded()))…\(Int(b.rounded()))" }
+        // Beside: the card hangs on the tile's window, the tile is inside it and the card starts where Arc's does beside it.
+        let beside = panel.parent === window && t.minX >= w.minX - 0.5 && t.maxX <= w.maxX + 0.5
+            && abs(c.minX - window.sidebarSide.cardMinX(beside: t, gap: -4, width: c.width)) <= 1
+        return " card=\(r(c.minX, c.maxX)) tile=\(r(t.minX, t.maxX)) window=\(r(w.minX, w.maxX)) beside=\(beside ? 1 : 0)"
+    }
     private var opened = 0
 }
 
@@ -496,41 +540,24 @@ private struct MeetingReminderView: View {
 
 // MARK: - Panel
 
-/// The card's window: no key, no title, the card inset by room for its shadow; it scales and
-/// fades as Arc's does (the window's own shadow couldn't follow the scale, so the card draws one).
-private final class PreviewPanel: NSPanel {
-    static let margin: CGFloat = 24
-    private let card = NSView()
+private final class PreviewPanel: HoverCardPanel {
     private var host: NSHostingView<AnyView>
 
     init(content: AnyView) {
         host = FirstMouseHostingView(rootView: content)
-        super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        backgroundColor = .clear
-        isOpaque = false
-        hasShadow = false
-        level = .floating
-        acceptsMouseMovedEvents = true
-        becomesKeyOnlyIfNeeded = true
-        animationBehavior = .none
-        let root = TrackingView()
-        root.wantsLayer = true
-        contentView = root
-        card.wantsLayer = true
+        // Grow from a point near the tile, measured from Arc’s frames.
+        super.init(anchor: CGPoint(x: 0.33, y: 0.86),
+                   opening: (FavoritePreviewMotion.openScale, FavoritePreviewMotion.openDuration),
+                   closing: (FavoritePreviewMotion.closeScale, FavoritePreviewMotion.closeDuration),
+                   onEnter: { FavoritePreviewCard.shared.pointerEnteredCard() },
+                   onExit: { FavoritePreviewCard.shared.pointerLeftCard() })
         card.layer?.shadowColor = NSColor.black.cgColor
         card.layer?.shadowOpacity = 0.35
         card.layer?.shadowRadius = 10
         card.layer?.shadowOffset = CGSize(width: 0, height: -4)
-        root.addSubview(card)
         card.addSubview(host)
         fit()
     }
-
-    override var canBecomeKey: Bool { false }
-    override var canBecomeMain: Bool { false }
-
-    /// The card on screen (the window is larger, for the shadow).
-    var cardFrame: NSRect { frame.insetBy(dx: Self.margin, dy: Self.margin) }
 
     /// cra://debug?previewFill (#992): the card's colour as drawn, as #RRGGBB, 5 pt below its top three quarters of
     /// the way across, where every card shows only its background.
@@ -550,16 +577,9 @@ private final class PreviewPanel: NSPanel {
 
     private func fit() {
         let size = host.fittingSize
-        let m = Self.margin
-        setContentSize(NSSize(width: size.width + 2 * m, height: size.height + 2 * m))
-        card.frame = NSRect(x: m, y: m, width: size.width, height: size.height)
+        setCardSize(size)
         host.frame = card.bounds
         card.layer?.shadowPath = CGPath(roundedRect: card.bounds, cornerWidth: 10, cornerHeight: 10, transform: nil)
-        (contentView as? TrackingView)?.cardRect = card.frame
-    }
-
-    func place(cardTopLeft p: NSPoint) {
-        setFrameTopLeftPoint(NSPoint(x: p.x - Self.margin, y: p.y + Self.margin))
     }
 
     func replace(_ view: AnyView) {
@@ -568,80 +588,12 @@ private final class PreviewPanel: NSPanel {
         fit()
         setFrameTopLeftPoint(top)
     }
-
-    /// Arc's opening: from about 80 % about a point near the tile, fading in, some 4 frames. A card that hangs
-    /// from a window goes right above it: ordered to the front, it took a browser window in the background over
-    /// the app in use with it (#758).
-    func open() {
-        if let parent { order(.above, relativeTo: parent.windowNumber) } else { orderFront(nil) }
-        guard let layer = card.layer else { return }
-        setAnchor(layer)
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 0
-        fade.toValue = 1
-        var animations: [CAAnimation] = [fade]
-        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            let grow = CABasicAnimation(keyPath: "transform.scale")
-            grow.fromValue = FavoritePreviewMotion.openScale
-            grow.toValue = 1
-            animations.append(grow)
-        }
-        let group = CAAnimationGroup()
-        group.animations = animations
-        group.duration = FavoritePreviewMotion.openDuration
-        group.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        layer.add(group, forKey: "open")
-    }
-
-    func close(animated: Bool) {
-        parent?.removeChildWindow(self)
-        guard animated, let layer = card.layer else { orderOut(nil); return }
-        setAnchor(layer)
-        CATransaction.begin()
-        CATransaction.setCompletionBlock { [weak self] in self?.orderOut(nil) }
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 1
-        fade.toValue = 0
-        let shrink = CABasicAnimation(keyPath: "transform.scale")
-        shrink.fromValue = 1
-        shrink.toValue = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 1 : FavoritePreviewMotion.closeScale
-        let group = CAAnimationGroup()
-        group.animations = [fade, shrink]
-        group.duration = FavoritePreviewMotion.closeDuration
-        group.timingFunction = CAMediaTimingFunction(name: .easeIn)
-        group.fillMode = .forwards
-        group.isRemovedOnCompletion = false
-        layer.add(group, forKey: "close")
-        CATransaction.commit()
-    }
-
-    /// The scale's fixed point: a third of the way in, near the top (measured from Arc's frames).
-    private func setAnchor(_ layer: CALayer) {
-        let anchor = CGPoint(x: 0.33, y: 0.86)
-        let f = card.frame
-        layer.anchorPoint = anchor
-        layer.position = CGPoint(x: f.minX + anchor.x * f.width, y: f.minY + anchor.y * f.height)
-    }
 }
 
 /// Clicks in the card act at once, though its window never becomes key (Arc's
 /// HostingViewAcceptingFirstMouse).
 private final class FirstMouseHostingView: NSHostingView<AnyView> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-}
-
-/// Tells the card's controller when the pointer comes onto the card and leaves it.
-private final class TrackingView: NSView {
-    var cardRect: NSRect = .zero { didSet { updateTrackingAreas() } }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        for t in trackingAreas where t.owner === self { removeTrackingArea(t) }
-        addTrackingArea(NSTrackingArea(rect: cardRect, options: [.mouseEnteredAndExited, .activeAlways], owner: self, userInfo: nil))
-    }
-
-    override func mouseEntered(with event: NSEvent) { MainActor.assumeIsolated { FavoritePreviewCard.shared.pointerEnteredCard() } }
-    override func mouseExited(with event: NSEvent) { MainActor.assumeIsolated { FavoritePreviewCard.shared.pointerLeftCard() } }
 }
 
 // MARK: - Views

@@ -17,6 +17,8 @@ struct SiteControlCenterActions {
     var capture: () -> Void = {}
     var captureFullPage: () -> Void = {}
     var runExtension: (String) -> Void = { _ in }
+    /// A page of an extension's right-click menu (Options, Manage Extension…) in a new tab (#1769).
+    var openURL: (String) -> Void = { _ in }
     var addExtension: () -> Void = {}
     var manageExtensions: () -> Void = {}
     var clearCache: () -> Void = {}
@@ -69,20 +71,27 @@ final class SiteControlCenterView: NSView {
     private let protectedMedia: String?
     /// The Safari's Engine row, nil without it (a page that uses no DRM).
     private let safariEngine: SafariEngineRow?
+    /// Only the Safari part, for the compass in the address field (SafariEngineNotice): the Protected Media card and
+    /// the Safari's Engine switch.
+    private let safariPart: Bool
     private var extensions: ExtensionStore { .shared }
     /// The tiles by extension ID, whose icons follow the extensions' own changes in place.
     private var extensionTiles: [String: SiteExtensionTile] = [:]
+    var debugColours: String { colors.debugDescription }
+    /// The page the popover is for (a Peek's in the field, #1891), for cra.log.
+    var debugURL: String { url }
 
-    init(url: String, secure: Bool, dark: Bool, profile: String, incognito: Bool = false, tab: UUID?, protectedMedia: String? = nil,
-         safariEngine: SafariEngineRow? = nil, actions: SiteControlCenterActions, store: SidebarStore) {
+    init(url: String, secure: Bool, dark: Bool, themeColor: String? = nil, profile: String, incognito: Bool = false, tab: UUID?, protectedMedia: String? = nil,
+         safariEngine: SafariEngineRow? = nil, safariPart: Bool = false, actions: SiteControlCenterActions, store: SidebarStore) {
         self.protectedMedia = protectedMedia
         self.safariEngine = safariEngine
+        self.safariPart = safariPart
         self.url = url
         self.secure = secure
         self.profile = profile
         self.incognito = incognito
         self.tab = tab
-        colors = SiteControlCenterColors(dark: dark)
+        colors = SiteControlCenterColors(dark: dark, themeColor: themeColor)
         self.actions = actions
         self.store = store
         super.init(frame: NSRect(x: 0, y: 0, width: M.width, height: 100))
@@ -173,12 +182,15 @@ final class SiteControlCenterView: NSView {
     private func build() {
         subviews.forEach { $0.removeFromSuperview() }
         let x = M.inset, w = M.width - 2 * M.inset
+        if safariPart { return buildSafariPart(x: x, width: w) }
         var y: CGFloat = 9
         // The four raised action buttons.
         let share = actions.share
         let second: (String, String, () -> Void) = actions.newBoost.map { (BoostGlyph.symbol, "New Boost", $0) } ?? ("link", "Copy URL", actions.copyURL)
+        // Arc's name for it, with the shortcut in its tip (#2154); the tip follows a shortcut changed in Settings.
+        let captureKeys = KeyBindingRegistry.shared.action("capturePage")?.primary.map { " (\($0.display))" } ?? ""
         for (i, (symbol, help, run)) in [("square.and.arrow.up", "Share", {}), second,
-                                         ("camera", "Capture this page", actions.capture),
+                                         ("camera", "Capture a portion of this page" + captureKeys, actions.capture),
                                          ("text.viewfinder", "Capture the full page", actions.captureFullPage)].enumerated() {
             let b = SiteActionButton(symbol: symbol, help: help, colors: colors, action: run)
             if i == 0 { b.onClick = { [weak b] in if let b { share(b) } } }
@@ -207,6 +219,11 @@ final class SiteControlCenterView: NSView {
                                                  ExtensionStore.shared.setPinned(e.extensionID, !ExtensionStore.shared.isPinned(e.extensionID, inProfile: profile), inProfile: profile)
                                              })
                 tile.show(icon: liveIcon(e))
+                // Arc: a right-click on the tile is the extension's menu, Pin or Unpin by where it is (#1769).
+                tile.contextMenu = { [profile, actions] in
+                    ExtensionsMenu.actionMenu(for: e, profile: profile, pinned: ExtensionStore.shared.isPinned(e.extensionID, inProfile: profile),
+                                              open: actions.openURL)
+                }
                 extensionTiles[e.extensionID] = tile
                 return tile
             }
@@ -244,7 +261,8 @@ final class SiteControlCenterView: NSView {
             y += CGFloat(h) + 15
         }
         // Settings: three switch rows.
-        let settings = SiteSectionView(title: "Settings", hoverText: nil, colors: colors, onHeaderClick: {})
+        // Arc: "More" opens Chromium's settings for the site, in a Peek (#1815).
+        let settings = SiteSectionView(title: "Settings", hoverText: "More", colors: colors, onHeaderClick: actions.siteSettings)
         let developer = store.settings.isDeveloperMode(url: url)
         // Per site like Arc (#326); Settings ▸ Tabs keeps the default for the others.
         let autoPiP = store.settings.allowsAutoPictureInPicture(url: url)
@@ -260,6 +278,16 @@ final class SiteControlCenterView: NSView {
             rowsSpec.insert(("shield.fill", "Ad Blocking", active ? "On" : "Off · Reload page",
                              active, { store.settings.toggleFilters(on: host) }), at: 1)
         }
+        // Adaptive Dark Mode / Dark websites (#1452): whether this site is drawn dark or kept light.
+        // Shown in dark mode on non-WebKit http(s) pages (even when global Dark websites is off if the
+        // engine supports per-WebContents adaptive dark mode, so sites can opt in with one click).
+        let pagesDark = store.settings.websiteAppearance.pagesDark(macDark: SystemAppearance.shared.macOSDark)
+        let showsDarkWebsiteRow = protectedMedia == nil && AppSettings.filterHost(url) != nil
+            && (store.settings.darkenWebsites || (pagesDark && DarkWebsitesSetting.engineSupportsAdaptiveDark))
+        if showsDarkWebsiteRow {
+            let dark = store.settings.darkensSite(url: url)
+            rowsSpec.append(("moon.fill", "Dark Website", dark ? "On" : "Off", dark, { store.settings.toggleAdaptiveDarkWebsite(url: url) }))
+        }
         // A page that plays DRM, or one in WebKit: which engine plays this site, or for a mixed
         // site (YouTube) its protected videos or just this one (docs/protected-media.md).
         if let row = safariEngine {
@@ -268,6 +296,7 @@ final class SiteControlCenterView: NSView {
         }
         for (i, r) in rowsSpec.enumerated() {
             let row = SiteSettingRow(symbol: r.0, title: r.1, subtitle: r.2, active: r.3, colors: colors, action: r.4)
+            if r.0 == "safari", let engineRow = safariEngine { explain(row, engineRow) }
             row.frame = NSRect(x: 0, y: 27 + CGFloat(i) * 43, width: 208, height: 33)
             settings.addSubview(row)
         }
@@ -288,11 +317,49 @@ final class SiteControlCenterView: NSView {
         more.frame = NSRect(x: x + w - 32, y: y, width: 32, height: 32)
         addSubview(more)
         y += 32 + M.inset
-        let size = NSSize(width: M.width, height: y)
+        fit(height: y)
+    }
+
+    private func fit(height: CGFloat) {
+        let size = NSSize(width: M.width, height: height)
         if frame.size != size {
             setFrameSize(size)
             onResize(size)
         }
+    }
+
+    /// The Safari's Engine switch's help says what doesn't carry over to Safari's engine (#1203), as its tooltip.
+    private func explain(_ row: SiteSettingRow, _ engineRow: SafariEngineRow) {
+        let siteName = URL(string: url)?.host.map { $0.hasPrefix("www.") ? String($0.dropFirst(4)) : $0 } ?? "This site"
+        row.toolTip = engineRow.help(site: siteName)
+        row.setAccessibilityHelp(row.toolTip)
+    }
+
+    /// The compass's panel: the Protected Media card, then under a rule the Safari's Engine switch for the site, the
+    /// same row as in Settings. The Why? of the old notice lives here.
+    private func buildSafariPart(x: CGFloat, width w: CGFloat) {
+        var y: CGFloat = 13
+        if let service = protectedMedia {
+            let card = SiteProtectedMediaCard(service: service, width: w, colors: colors, learnMore: actions.learnAboutProtectedMedia)
+            card.frame.origin = NSPoint(x: x, y: y)
+            addSubview(card)
+            y += card.frame.height + 12
+        }
+        if let engineRow = safariEngine {
+            let divider = NSView(frame: NSRect(x: x, y: y, width: w, height: 1))
+            divider.wantsLayer = true
+            divider.layer?.backgroundColor = colors.divider.cgColor
+            addSubview(divider)
+            y += 1 + 10
+            let press = actions.pressSafariEngine
+            let row = SiteSettingRow(symbol: "safari", title: "Safari’s Engine", subtitle: engineRow.state, active: engineRow.isOn,
+                                     colors: colors, action: { press(engineRow) })
+            explain(row, engineRow)
+            row.frame = NSRect(x: x, y: y, width: 208, height: 33)
+            addSubview(row)
+            y += 33
+        }
+        fit(height: y + M.inset)
     }
 }
 
@@ -300,6 +367,14 @@ final class SiteControlCenterView: NSView {
 /// `dark` is macOS's appearance, not the space's: like Arc's menus, the popover follows the Mac (#171).
 struct SiteControlCenterColors {
     let dark: Bool
+    /// The space's colour (its accent, else its first), which a light popover's circles and pinned badge take (#1215).
+    var themeColor: String? = nil
+    /// That colour's tone on a light popover (SiteControlCenterTones), in extended sRGB: Arc's runs outside sRGB.
+    private var lightAccent: NSColor? {
+        guard !dark, let c = SiteControlCenterTones.lightAccent(themeColor: themeColor) else { return nil }
+        var components: [CGFloat] = [c.r, c.g, c.b, 1]
+        return NSColor(colorSpace: .extendedSRGB, components: &components, count: 4)
+    }
     var background: NSColor { dark ? NSColor(hex: "#272728") : NSColor(hex: "#F4F4F5") }
     var tile: NSColor { dark ? .white.withAlphaComponent(0.07) : .black.withAlphaComponent(0.05) }
     var tileHover: NSColor { dark ? .white.withAlphaComponent(0.09) : .black.withAlphaComponent(0.08) }
@@ -307,23 +382,47 @@ struct SiteControlCenterColors {
     var header: NSColor { dark ? NSColor(hex: "#D4D4D5") : NSColor(hex: "#2A2A2C") }
     var secondary: NSColor { dark ? NSColor(hex: "#979798") : NSColor(hex: "#6E6E73") }
     var divider: NSColor { dark ? .white.withAlphaComponent(0.1) : .black.withAlphaComponent(0.1) }
-    var footerFill: NSColor { dark ? NSColor(hex: "#363536") : .black.withAlphaComponent(0.05) }
-    var moreFill: NSColor { dark ? NSColor(hex: "#403F40") : .black.withAlphaComponent(0.08) }
+    /// The Secure pill and the "…" under the settings. On a dark popover Arc lays 4 % white over its translucent
+    /// background, both alike (86 to 93 and 45 to 52 in giladgd's 1x capture, #1769); Cra filled them with opaque
+    /// greys, the pill darker than the popover round it.
+    var footerFill: NSColor { dark ? .white.withAlphaComponent(SiteControlCenterTones.darkFooterWhite) : .black.withAlphaComponent(0.05) }
+    var moreFill: NSColor { dark ? .white.withAlphaComponent(SiteControlCenterTones.darkFooterWhite) : .black.withAlphaComponent(0.08) }
+    /// Their hover: SwiftUI's .brightness(0.04), which lifts a translucent white by its own 4 %.
+    func footerHover(_ c: NSColor) -> NSColor {
+        if dark { return .white.withAlphaComponent(SiteControlCenterTones.darkFooterHoverWhite) }
+        let s = c.usingColorSpace(.sRGB) ?? c
+        return NSColor(srgbRed: min(1, s.redComponent + 0.04), green: min(1, s.greenComponent + 0.04), blue: min(1, s.blueComponent + 0.04),
+                       alpha: s.alphaComponent)
+    }
     /// Pinned badge and active setting circles.
     /// Light themes invert Arc's dark-theme pair: a near-white badge vanishes on light tiles.
-    var accent: NSColor { dark ? NSColor(hex: "#F0F1FE") : NSColor(hex: "#232325") }
-    var inactive: NSColor { dark ? NSColor(hex: "#6A6A6F") : NSColor(hex: "#C7C7CC") }
+    var accent: NSColor { dark ? NSColor(hex: "#F0F1FE") : lightAccent ?? NSColor(hex: "#232325") }
+    var inactive: NSColor {
+        dark ? NSColor(hex: "#6A6A6F") : lightAccent?.withAlphaComponent(SiteControlCenterTones.lightOffOpacity) ?? NSColor(hex: "#C7C7CC")
+    }
     var pinHover: NSColor { dark ? NSColor(hex: "#7F7E85") : NSColor(hex: "#8E8E93") }
-    var glyphOnAccent: NSColor { dark ? NSColor(hex: "#232325") : .white }
-    var glyphOnInactive: NSColor { dark ? NSColor(hex: "#232325") : NSColor(hex: "#3A3A3C") }
+    /// On a light popover with the space's colour, Arc cuts the glyphs out of the circles: the panel's colour.
+    var glyphOnAccent: NSColor { dark ? NSColor(hex: "#232325") : lightAccent != nil ? background : .white }
+    var glyphOnInactive: NSColor { dark ? NSColor(hex: "#232325") : lightAccent != nil ? background : NSColor(hex: "#3A3A3C") }
     /// The pin glyph: cut out of the badge in the panel colour (dark), white on light themes.
-    var pinGlyph: NSColor { dark ? background : .white }
+    var pinGlyph: NSColor { dark || lightAccent != nil ? background : .white }
     func actionFill(hovered: Bool) -> [NSColor] {
         dark ? [NSColor(hex: hovered ? "#3C3C3C" : "#363636"), NSColor(hex: hovered ? "#272727" : "#212121")]
              : [NSColor(hex: hovered ? "#FFFFFF" : "#FDFDFD"), NSColor(hex: hovered ? "#F2F2F2" : "#EDEDED")]
     }
     var actionHighlight: NSColor { dark ? NSColor(hex: "#69696A") : .white }
-    var actionOutline: NSColor { dark ? NSColor(hex: "#141115") : .black.withAlphaComponent(0.14) }
+    /// "theme=#RRGGBB follows=yes on=#RRGGBB off=#RRGGBB@0.30 outline=0.31", for a scenario (#1215).
+    var debugDescription: String {
+        func hex(_ c: NSColor) -> String {
+            let s = c.usingColorSpace(.sRGB) ?? c
+            func ch(_ v: CGFloat) -> Int { max(0, min(255, Int((v * 255).rounded()))) }
+            return String(format: "#%02X%02X%02X", ch(s.redComponent), ch(s.greenComponent), ch(s.blueComponent))
+        }
+        return "theme=\(themeColor ?? "none") follows=\(lightAccent != nil ? "yes" : "no") on=\(hex(accent)) "
+            + String(format: "off=%@@%.2f outline=%.2f", hex(inactive), inactive.alphaComponent, actionOutline.alphaComponent)
+    }
+    /// Arc's light hairline (#1215): #ADB0B8 round a #FBFBFB button.
+    var actionOutline: NSColor { dark ? NSColor(hex: "#141115") : .black.withAlphaComponent(SiteControlCenterTones.lightOutlineOpacity) }
 }
 
 /// A view that tracks the pointer and acts on release, the base of the popover's controls.
@@ -356,12 +455,17 @@ private class SiteHoverView: NSView {
     }
 }
 
-/// A titled section; hovering it shows `hoverText` at the header's right end (Arc: "Manage").
+/// A titled section; hovering it shows `hoverText` at the header's right end (Arc: "Manage", "More"), fading in and
+/// out over Arc's 0.1 s (#1815: it popped in and out).
 private final class SiteSectionView: SiteHoverView {
+    /// The fade of the header's text (giladgd's recording of Arc 1.177, 16 Dec 2026: four to five frames at 42 fps).
+    static let fadeDuration: TimeInterval = 0.1
+    let title: String
     private let manage: NSTextField?
     private let onHeaderClick: () -> Void
 
     init(title: String, hoverText: String?, colors: SiteControlCenterColors, onHeaderClick: @escaping () -> Void) {
+        self.title = title
         self.onHeaderClick = onHeaderClick
         manage = hoverText.map { t in
             let l = NSTextField.sidebarLabel(size: 12, weight: .semibold)
@@ -377,14 +481,20 @@ private final class SiteSectionView: SiteHoverView {
         label.frame = NSRect(x: -SidebarText.inset, y: 0, width: 200, height: 17)
         addSubview(label)
         if let manage {
-            manage.isHidden = true
+            manage.alphaValue = 0
             addSubview(manage)
         }
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    override func refresh() { manage?.isHidden = !hovered }
+    override func refresh() {
+        guard let manage else { return }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = Self.fadeDuration
+            manage.animator().alphaValue = hovered ? 1 : 0
+        }
+    }
 
     override func layout() {
         super.layout()
@@ -392,8 +502,23 @@ private final class SiteSectionView: SiteHoverView {
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard let manage, !manage.isHidden, manage.frame.contains(convert(event.locationInWindow, from: nil)) else { return }
+        guard let manage, hovered, manage.frame.contains(convert(event.locationInWindow, from: nil)) else { return }
         onHeaderClick()
+    }
+
+    /// `cra://debug?siteControlsPress=Section:<title>`: the pointer onto the header, the text's opacity halfway
+    /// through its fade and once in, then its click (#1815).
+    func debugHoverAndClick(report: @escaping (String) -> Void) {
+        guard let manage else { return report("section \(title): no hover text") }
+        hovered = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.fadeDuration / 2) { [weak self] in
+            let mid = manage.layer?.presentation()?.opacity ?? Float(manage.alphaValue)
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.fadeDuration * 2) {
+                guard let self else { return }
+                report(String(format: "section \(self.title): \(manage.stringValue) halfway=%.2f shown=%.2f", mid, manage.alphaValue))
+                self.onHeaderClick()
+            }
+        }
     }
 }
 
@@ -460,6 +585,11 @@ private final class SiteExtensionTile: SiteTile {
     /// next to the tile in the grid, above it, so nothing clips it (SwiftUI's .offset).
     let badge = SiteHoverView()
     private let pinGlyph = NSImageView()
+
+    /// The extension's right-click menu, as its toolbar button's (#1769).
+    var contextMenu: (() -> NSMenu)?
+
+    override func menu(for event: NSEvent) -> NSMenu? { contextMenu?() }
 
     /// Set when the extension does nothing on this page (a WebKit page and no popup): the tile dims, says why
     /// in its tooltip, and a click does nothing. Its pin still works.
@@ -570,6 +700,9 @@ private final class SiteActionButton: SiteHoverView {
     private let highlightMask = CAShapeLayer()
     private let outline = CAShapeLayer()
     private let glyph = NSImageView()
+    private var tip: ArcTooltipAnchorView?
+    /// The keys its tip shows (cra://debug?siteControls=, #2154).
+    var tipKeys: String { tip?.keys.joined() ?? "" }
 
     init(symbol: String, help: String, colors: SiteControlCenterColors, action: @escaping () -> Void) {
         self.colors = colors
@@ -591,31 +724,76 @@ private final class SiteActionButton: SiteHoverView {
         outline.strokeColor = colors.actionOutline.cgColor
         outline.lineWidth = 0.5
         layer?.addSublayer(outline)
-        glyph.image = symbol == BoostGlyph.symbol ? BoostGlyph.image(size: 15) : SidebarSymbols.image(symbol, size: 15)
+        glyph.image = symbol == BoostGlyph.symbol ? BoostGlyph.creationImage() : SidebarSymbols.image(symbol, size: 15)
         glyph.contentTintColor = colors.text
         glyph.imageScaling = .scaleNone
         addSubview(glyph)
-        _ = ArcTooltipAnchorView.attach(to: self, help: help)
+        tip = ArcTooltipAnchorView.attach(to: self, help: help)
         setAccessibilityElement(true)
-        setAccessibilityLabel(help)
+        setAccessibilityLabel(tip?.text)
         setAccessibilityRole(.button)
         refresh()
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
+    /// Arc's action buttons grow a little under the pointer (#1215, measured from a 60 fps recording of Arc by its
+    /// reporter: the outline moves out about 0.9 px on a 97 px button, most of it in the first frame and settled in about
+    /// 80 ms, and back the same way): 2 % about the button's middle over 0.1 s, ease-out.
+    static let hoverScale: CGFloat = 1.02
+    static let hoverDuration: CFTimeInterval = 0.1
+    /// The scale the button is at or going to (cra://debug's site controls read).
+    private(set) var scale: CGFloat = 1
+
     override func refresh() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         fill.colors = colors.actionFill(hovered: hovered).map(\.cgColor)
         CATransaction.commit()
+        let target = hovered ? Self.hoverScale : 1
+        guard target != scale else { return }
+        scale = target
+        applyScale(animated: window != nil && !ReduceMotion.isOn)
     }
+
+    /// The fill, outline and glyph scaled about the button's middle (its layer's sublayers, from the layer's anchor at its corner).
+    private func scaleTransform(_ s: CGFloat) -> CATransform3D {
+        let mid = CGPoint(x: bounds.midX, y: bounds.midY)
+        return CATransform3DTranslate(CATransform3DScale(CATransform3DMakeTranslation(mid.x, mid.y, 0), s, s, 1), -mid.x, -mid.y, 0)
+    }
+
+    private func applyScale(animated: Bool) {
+        guard let layer else { return }
+        let to = scaleTransform(scale)
+        if animated {
+            let grow = CABasicAnimation(keyPath: "sublayerTransform")
+            grow.fromValue = NSValue(caTransform3D: layer.presentation()?.sublayerTransform ?? layer.sublayerTransform)
+            grow.toValue = NSValue(caTransform3D: to)
+            grow.duration = Self.hoverDuration
+            grow.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            layer.add(grow, forKey: "hoverScale")
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.sublayerTransform = to
+        CATransaction.commit()
+    }
+
+    /// cra://debug: the scale and where the fill lands in the button's own frame after it ("1.02 -0.6,-0.6 61.2x33.7").
+    var debugScale: String {
+        let r = fill.convert(fill.bounds, to: layer)
+        return String(format: "%.2f %.1f,%.1f %.1fx%.1f", scale, r.minX, r.minY, r.width, r.height)
+    }
+
+    /// cra://debug: the pointer over the button, or off it, as its tracking area reports it.
+    func debugHover(_ on: Bool) { hovered = on }
 
     override func layout() {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         fill.frame = bounds
+        layer?.sublayerTransform = scaleTransform(scale)
         // Flipped: the fill and highlight run from the top (y 0) down.
         fill.startPoint = CGPoint(x: 0.5, y: 0)
         fill.endPoint = CGPoint(x: 0.5, y: 1)
@@ -653,8 +831,25 @@ private final class SiteSettingRow: SiteHoverView {
         circle.layer?.cornerRadius = 16
         circle.layer?.backgroundColor = (active ? colors.accent : colors.inactive).cgColor
         let glyph = NSImageView(frame: circle.bounds)
-        glyph.image = symbol == BoostGlyph.symbol ? BoostGlyph.image(size: 13, filled: true) : SidebarSymbols.image(symbol, size: 13, weight: .semibold)
-        glyph.contentTintColor = active ? colors.glyphOnAccent : colors.glyphOnInactive
+        let tint = active ? colors.glyphOnAccent : colors.glyphOnInactive
+        if symbol == BoostGlyph.symbol {
+            // Arc's brush sits slightly down and right in both states. The circle is unflipped.
+            glyph.frame = circle.bounds.offsetBy(dx: 0.5, dy: -0.5)
+            glyph.image = SidebarSymbols.image("paintbrush.fill", size: 14)
+            if active {
+                // Keep the address button's twinkle clear of the circle's curved edge.
+                circle.addBoostSparks(color: tint, spread: 0.8)
+            } else {
+                let sparkle = NSImageView(frame: NSRect(x: 4.5, y: 17, width: 10, height: 10))
+                sparkle.image = SidebarSymbols.image("sparkle", size: 6.5, weight: .semibold)
+                sparkle.imageScaling = .scaleNone
+                sparkle.contentTintColor = tint
+                circle.addSubview(sparkle)
+            }
+        } else {
+            glyph.image = SidebarSymbols.image(symbol, size: 13, weight: .semibold)
+        }
+        glyph.contentTintColor = tint
         glyph.imageScaling = .scaleNone
         circle.addSubview(glyph)
         addSubview(circle)
@@ -701,17 +896,10 @@ enum BoostGlyph {
     /// What callers pass for it where a symbol name goes.
     static let symbol = "cra.boost"
 
-    static func image(size: CGFloat, filled: Bool = false) -> NSImage? {
-        guard let brush = SidebarSymbols.image(filled ? "paintbrush.fill" : "paintbrush", size: size * 0.92, weight: filled ? .semibold : .regular),
-              let spark = SidebarSymbols.image("sparkle", size: size * 0.5, weight: .semibold) else { return nil }
-        let w = brush.size.width + spark.size.width * 0.45, h = brush.size.height + spark.size.height * 0.45
-        let img = NSImage(size: NSSize(width: w, height: h), flipped: false) { _ in
-            brush.draw(in: NSRect(x: w - brush.size.width, y: 0, width: brush.size.width, height: brush.size.height))
-            spark.draw(in: NSRect(x: 0, y: h - spark.size.height, width: spark.size.width, height: spark.size.height))
-            return true
-        }
-        img.isTemplate = true
-        return img
+    static func creationImage() -> NSImage? {
+        let image = SidebarCreationSymbol.boost.image()
+        image?.size = NSSize(width: 18, height: 18)
+        return image
     }
 }
 
@@ -832,10 +1020,8 @@ private final class SiteSecurityPill: SiteHoverView {
     required init?(coder: NSCoder) { fatalError() }
 
     override func refresh() {
-        // The More button's hover: SwiftUI's .brightness(0.04).
-        let c = colors.footerFill.usingColorSpace(.sRGB) ?? colors.footerFill
-        layer?.backgroundColor = (hovered && clickable ? NSColor(srgbRed: min(1, c.redComponent + 0.04), green: min(1, c.greenComponent + 0.04),
-                                                                  blue: min(1, c.blueComponent + 0.04), alpha: c.alphaComponent) : c).cgColor
+        // The More button's hover.
+        layer?.backgroundColor = (hovered && clickable ? colors.footerHover(colors.footerFill) : colors.footerFill).cgColor
     }
 }
 
@@ -906,9 +1092,7 @@ private final class SiteMoreButton: SiteHoverView {
 
     override func refresh() {
         // SwiftUI's .brightness(0.04) on hover.
-        let c = colors.moreFill.usingColorSpace(.sRGB) ?? colors.moreFill
-        layer?.backgroundColor = (hovered ? NSColor(srgbRed: min(1, c.redComponent + 0.04), green: min(1, c.greenComponent + 0.04),
-                                                    blue: min(1, c.blueComponent + 0.04), alpha: c.alphaComponent) : c).cgColor
+        layer?.backgroundColor = (hovered ? colors.footerHover(colors.moreFill) : colors.moreFill).cgColor
     }
 }
 
@@ -929,6 +1113,9 @@ final class BlockMenuItem: NSMenuItem {
 @MainActor
 final class SiteControlCenterPopover: NSObject, NSPopoverDelegate {
     private var popover: NSPopover?
+    /// Esc closes the popover wherever the keyboard is, as Arc's (#1938): with the floating sidebar's panel key it went
+    /// to the panel, which closed the browser window.
+    private var escapeMonitor: Any?
     /// When the mouse-down that closed the popover from outside happened (event time).
     private var closingClick: TimeInterval?
 
@@ -950,9 +1137,10 @@ final class SiteControlCenterPopover: NSObject, NSPopoverDelegate {
         return closedByThisClick
     }
 
-    func show(relativeTo rect: NSRect, of view: NSView, url: String, secure: Bool, dark: Bool, profile: String, incognito: Bool = false, tab: UUID?,
+    /// `safariPart`: only the Protected Media card and the Safari's Engine switch, for the compass in the address field.
+    func show(relativeTo rect: NSRect, of view: NSView, url: String, secure: Bool, dark: Bool, themeColor: String? = nil, profile: String, incognito: Bool = false, tab: UUID?,
               protectedMedia: String? = nil, safariEngine: SafariEngineRow? = nil, toggleChecked: Bool = false,
-              store: SidebarStore, actions: SiteControlCenterActions) {
+              store: SidebarStore, actions: SiteControlCenterActions, safariPart: Bool = false) {
         if !toggleChecked, closesInstead() { endPicking(); return }
         if let popover, popover.isShown { replacing = true; popover.performClose(nil); replacing = false }
         let p = NSPopover()
@@ -981,8 +1169,8 @@ final class SiteControlCenterPopover: NSObject, NSPopoverDelegate {
         acts.newBoost = actions.newBoost.map(closing)
         acts.editBoost = { [weak p] id in p?.performClose(nil); actions.editBoost(id) }
         acts.manageBoosts = closing(actions.manageBoosts)
-        let content = SiteControlCenterView(url: url, secure: secure, dark: dark, profile: profile, incognito: incognito, tab: tab, protectedMedia: protectedMedia,
-                                            safariEngine: safariEngine, actions: acts, store: store)
+        let content = SiteControlCenterView(url: url, secure: secure, dark: dark, themeColor: themeColor, profile: profile, incognito: incognito, tab: tab, protectedMedia: protectedMedia,
+                                            safariEngine: safariEngine, safariPart: safariPart, actions: acts, store: store)
         let host = NSViewController()
         host.view = content
         host.preferredContentSize = content.frame.size
@@ -990,12 +1178,23 @@ final class SiteControlCenterPopover: NSObject, NSPopoverDelegate {
         p.contentViewController = host
         popover = p
         p.show(relativeTo: rect, of: view, preferredEdge: .minY)
+        if let m = escapeMonitor { NSEvent.removeMonitor(m) }
+        escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard event.keyCode == 53, let self, self.picker == nil, self.isShown else { return event }
+                self.close()
+                return nil
+            }
+        }
+        onShown(true)
         showPicked()
         if letGoBeforeShown { letGo() }
     }
 
     /// An old popover closing for a new one: a picker started for the new one goes on.
     private var replacing = false
+    /// While the popover is open the URL field keeps its buttons, so it hangs from its sliders, as in Arc (#1769).
+    var onShown: (Bool) -> Void = { _ in }
 
     func close() { popover?.performClose(nil) }
 
@@ -1076,12 +1275,23 @@ final class SiteControlCenterPopover: NSObject, NSPopoverDelegate {
         guard let root = popover?.contentViewController?.view, popover?.isShown == true else { return CraLog.note("site controls: closed") }
         var actions: [String] = [], rows: [String] = []
         func walk(_ v: NSView) {
-            if v is SiteActionButton { actions.append(v.accessibilityLabel() ?? "") }
+            if let b = v as? SiteActionButton { actions.append((b.accessibilityLabel() ?? "") + (b.tipKeys.isEmpty ? "" : " " + b.tipKeys)) }
             if v is SiteSettingRow, v.accessibilityCustomActions()?.isEmpty == false { rows.append(v.accessibilityLabel() ?? "") }
             v.subviews.forEach(walk)
         }
         walk(root)
         CraLog.note("site controls: actions=\(actions.joined(separator: "|")) boosts=\(rows.joined(separator: "|"))")
+        CraLog.note("site controls page \(label): \((root as? SiteControlCenterView)?.debugURL ?? "none")")
+        // Each action button's scale and its fill after it (#1215: Arc's grow a little under the pointer).
+        var scales: [String] = []
+        func scalesOf(_ v: NSView) {
+            if let b = v as? SiteActionButton { scales.append("\(b.accessibilityLabel() ?? "?")=\(b.debugScale)") }
+            v.subviews.forEach(scalesOf)
+        }
+        scalesOf(root)
+        CraLog.note("site controls scale \(label): \(scales.joined(separator: " | "))")
+        // The colours a light popover takes from the space (#1215).
+        if let colours = (root as? SiteControlCenterView)?.debugColours { CraLog.note("site controls colours \(label): \(colours)") }
         // The extension ⌘E's picker rings (#709), under the read's label.
         CraLog.note("site controls picked \(label): \((root as? SiteControlCenterView)?.pickedName ?? "none")")
         // The extension grid's tiles, "<name>=on" or "=off" (dimmed on a WebKit page), and the Protected Media card.
@@ -1101,6 +1311,14 @@ final class SiteControlCenterPopover: NSObject, NSPopoverDelegate {
         }
         rowsOf(root)
         CraLog.note("site controls settings: \(settings.joined(separator: "|"))")
+        // The Safari's Engine switch's help, its tooltip (#1203).
+        var help = "none"
+        func helpOf(_ v: NSView) {
+            if v is SiteSettingRow, v.accessibilityLabel()?.hasPrefix("Safari’s Engine") == true { help = v.toolTip ?? "none" }
+            v.subviews.forEach(helpOf)
+        }
+        helpOf(root)
+        CraLog.note("site controls engine help: \(help)")
         // The arrow's fill (#723): the colour behind the popover's frame, which draws the arrow, against the body's.
         let view = root as? SiteControlCenterView
         let hex = { (c: CGColor?) -> String in
@@ -1119,16 +1337,54 @@ final class SiteControlCenterPopover: NSObject, NSPopoverDelegate {
     /// accessibility label (a row's chevron with `accessory`) pressed as a click would.
     func debugPress(_ label: String, accessory: Bool) {
         guard let root = popover?.contentViewController?.view else { return CraLog.note("site controls press: closed") }
-        func find(_ v: NSView) -> NSView? {
+        func find(_ v: NSView, _ name: String? = nil) -> NSView? {
             // An extension's tile by its name too (#531).
-            if (v is SiteActionButton || v is SiteSettingRow || v is SiteExtensionTile), v.accessibilityLabel() == label { return v }
-            for s in v.subviews { if let f = find(s) { return f } }
+            if (v is SiteActionButton || v is SiteSettingRow || v is SiteExtensionTile), v.accessibilityLabel() == (name ?? label) { return v }
+            for s in v.subviews { if let f = find(s, name) { return f } }
             return nil
         }
         // "More:<row>" (or "More:" to list them): a row of the "…" menu, which a scenario can't pop up (#853).
         if label.hasPrefix("More:") {
             func more(_ v: NSView) -> SiteMoreButton? { (v as? SiteMoreButton) ?? v.subviews.lazy.compactMap(more).first }
             return CraLog.note("site controls \(more(root)?.debugPick(String(label.dropFirst(5))) ?? "more menu: no button")")
+        }
+        // "Footer:": the Secure pill's and the "…"'s fills, "pill=white 0.04 more=white 0.04" (#1769).
+        if label == "Footer:" {
+            func fill(_ v: NSView?) -> String {
+                guard let c = v?.layer?.backgroundColor.flatMap({ NSColor(cgColor: $0)?.usingColorSpace(.sRGB) }) else { return "-" }
+                let tone = c.redComponent > 0.5 ? "white" : c.redComponent < 0.1 ? "black" : String(format: "#%02X%02X%02X", Int(c.redComponent * 255),
+                                                                                                  Int(c.greenComponent * 255), Int(c.blueComponent * 255))
+                return "\(tone) " + String(format: "%.2f", c.alphaComponent)
+            }
+            func first<T: NSView>(_ v: NSView, _ type: T.Type) -> T? { (v as? T) ?? v.subviews.lazy.compactMap { first($0, type) }.first }
+            return CraLog.note("site controls footer: pill=\(fill(first(root, SiteSecurityPill.self))) more=\(fill(first(root, SiteMoreButton.self)))")
+        }
+        // "Menu:<extension>": the rows of an extension tile's right-click menu (#1769), which a scenario can't pop up.
+        if label.hasPrefix("Menu:") {
+            let name = String(label.dropFirst(5))
+            guard let tile = find(root, name) as? SiteExtensionTile, let menu = tile.contextMenu?() else {
+                return CraLog.note("site controls menu \(name): no tile")
+            }
+            let rows = menu.items.map { $0.isSeparatorItem ? "-" : $0.title }.joined(separator: "|")
+            return CraLog.note("site controls menu \(name): \(rows)")
+        }
+        // "Section:<title>": a section header's hover text fading in, then clicked (#1815).
+        if label.hasPrefix("Section:") {
+            let title = String(label.dropFirst(8))
+            func section(_ v: NSView) -> SiteSectionView? {
+                if let s = v as? SiteSectionView, s.title == title { return s }
+                return v.subviews.lazy.compactMap(section).first
+            }
+            guard let s = section(root) else { return CraLog.note("site controls section \(title): none") }
+            return s.debugHoverAndClick { CraLog.note("site controls \($0)") }
+        }
+        // "Hover:<button>" / "Unhover:<button>": the pointer onto an action button or off it (#1215).
+        for (prefix, on) in [("Hover:", true), ("Unhover:", false)] where label.hasPrefix(prefix) {
+            guard let b = find(root, String(label.dropFirst(prefix.count))) as? SiteActionButton else {
+                return CraLog.note("site controls press: no \(label)")
+            }
+            b.debugHover(on)
+            return CraLog.note("site controls pressed \(label)")
         }
         guard let v = find(root) else { return CraLog.note("site controls press: no \(label)") }
         if accessory, let row = v as? SiteSettingRow { row.pressAccessory() } else { _ = v.accessibilityPerformPress() }
@@ -1146,6 +1402,9 @@ final class SiteControlCenterPopover: NSObject, NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) {
         guard (notification.object as? NSPopover) === popover else { return }
         popover = nil
+        if let m = escapeMonitor { NSEvent.removeMonitor(m) }
+        escapeMonitor = nil
+        onShown(false)
         if !replacing { endPicking() }
     }
 }

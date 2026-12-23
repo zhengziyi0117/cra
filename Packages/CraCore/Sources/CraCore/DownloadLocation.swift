@@ -41,6 +41,24 @@ public struct DownloadLocation: Codable, Equatable, Sendable {
     }
 }
 
+/// The Downloads folder a profile without a folder of its own saves to: the user's, or the one a test run names in
+/// CRA_TEST_DOWNLOADS_DIR (scripts/scenario.sh sets it to its data folder's home/Downloads), so a test copy's downloads
+/// never land in the real ~/Downloads of whoever runs the tests.
+public enum DownloadsFolder {
+    public static let environmentKey = "CRA_TEST_DOWNLOADS_DIR"
+
+    public static func url(environment: [String: String], system: URL) -> URL {
+        guard let path = environment[environmentKey], path.hasPrefix("/") else { return system }
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }
+
+    /// This process's: the user's Downloads folder unless the environment names a test run's.
+    public static var current: URL {
+        url(environment: ProcessInfo.processInfo.environment,
+            system: FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0])
+    }
+}
+
 /// The file a download is saved as: only a name inside `folder` (no path, no "." or "..",
 /// not hidden), " (n)" before the extension while the name is taken.
 public enum DownloadFileName {
@@ -60,5 +78,23 @@ public enum DownloadFileName {
             n += 1
         }
         return dest
+    }
+
+    /// A name with folders, as an extension's chrome.downloads.download gives "a file path relative to the Downloads
+    /// directory" (#1982): the folders, each cleaned as a file's name is, and the file's name. Empty, "." and ".." parts
+    /// are dropped, so the path never leaves the folder it is saved in.
+    public static func relativeParts(_ suggested: String) -> (folders: [String], name: String) {
+        var parts = suggested.split(separator: "/", omittingEmptySubsequences: true).map(String.init).filter { $0 != "." && $0 != ".." }
+        if suggested.hasSuffix("/") || parts.isEmpty { parts.append("") }
+        let name = parts.removeLast()
+        return (parts.map(sanitized), name)
+    }
+
+    /// Where a name with folders is saved in `folder`: below it in those folders, the file's name unique in the last
+    /// (`unique`). The folders may not exist yet: the caller makes them.
+    public static func unique(relative suggested: String, in folder: URL, exists: (String) -> Bool) -> URL {
+        let (folders, name) = relativeParts(suggested)
+        let dir = folders.reduce(folder) { $0.appendingPathComponent($1, isDirectory: true) }
+        return unique(name, in: dir, exists: exists)
     }
 }

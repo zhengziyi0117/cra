@@ -7,7 +7,8 @@ home
 budget rss=600 stalls50=5
 cra://open?url=${TRICKLE}/trickle.bin
 wait 2
-cra://debug?downloadState=started
+# until=progress: the readout once the first 64 KB is in. On GitHub's virtual Mac it came half a second after "wait 2".
+cra://debug?downloadState=started&until=progress
 expect-log download state started: running=true progress=0.007 rows=\["0\.1/10\.0 MB
 cra://debug?download=pause
 expect-log download control: pause

@@ -12,6 +12,101 @@ import Sparkle
 @MainActor
 @Observable
 final class SoftwareUpdater: NSObject {
+    private(set) var phase: Phase = .idle
+
+    /// Downloaded and waiting for a restart: "An update is ready!" in the sidebar.
+    private(set) var readyRelease: Release?
+
+    /// Found by a background check while automatic updates are off.
+    private(set) var foundRelease: Release?
+
+    /// The first launch after an update: "Cra Updated!" with See What's New.
+    private(set) var updatedTo: String? {
+        // The card's rows are settled when it appears, so a click on Star on GitHub saves the
+        // answer without the row leaving the card under the pointer.
+        didSet { if updatedTo != nil, oldValue == nil { updatedRows = UpdatedCardRow.rows(app?.store.settings ?? AppSettings()) } }
+    }
+
+    /// The "Cra updated!" card's rows (UpdatedCardRow.rows).
+    private(set) var updatedRows: [UpdatedCardRow] = UpdatedCardRow.allCases
+
+    /// The close button on a banner hides it until the next launch (Arc counts these in
+    /// autoUpdateBannerDismissalCount).
+    var bannerDismissed = false
+
+    /// Arc's "Automatically update my Arc" (Dia: "Automatically update Dia"): download in
+    /// the background and restart while the user is away. Off, a found update only shows a
+    /// banner. Stored by Sparkle as SUAutomaticallyUpdate.
+    var automaticallyUpdates = true {
+        didSet { updater?.automaticallyDownloadsUpdates = automaticallyUpdates }
+    }
+
+    private(set) var isAvailable = false
+
+    /// New or Stable (GitHub #476), each Mac's own, kept beside Sparkle's settings. A change takes effect at the next
+    /// check, which Sparkle moves up to a moment from now.
+    var channel = UpdateChannel(stored: UserDefaults.standard.string(forKey: Keys.channel)) {
+        didSet {
+            guard channel != oldValue else { return }
+            UserDefaults.standard.set(channel.rawValue, forKey: Keys.channel)
+            CraLog.note("update channel \(channel.rawValue), feed \(feedURL ?? "none")")
+            updater?.resetUpdateCycleAfterShortDelay()
+            lookUpStable()
+        }
+    }
+
+    /// The Stable release while it is older than this build. Sparkle never installs an older version, so a Mac that
+    /// switched to Stable stays where it is until Stable passes it, and Settings offers Stable's disk image instead.
+    private(set) var olderStable: AppcastRelease?
+
+    /// This launch came from an automatic restart, so it should not take focus.
+    private(set) var launchedByAutoUpdate = false
+
+    @ObservationIgnored private var updater: SPUUpdater?
+
+    @ObservationIgnored private weak var app: AppDelegate?
+
+    @ObservationIgnored private var window: UpdaterWindowController?
+
+    @ObservationIgnored private var installNow: (() -> Void)?
+
+    @ObservationIgnored private var choiceReply: ((SPUUserUpdateChoice) -> Void)?
+
+    @ObservationIgnored private var cancellation: (() -> Void)?
+
+    @ObservationIgnored private var acknowledgement: (() -> Void)?
+
+    @ObservationIgnored private var autoRestartTimer: ScheduledWork?
+
+    @ObservationIgnored private var inactiveSince: Date?
+
+    /// The last release Sparkle offered, so a staged copy of it can be found (showReady has no item).
+    private(set) var offeredRelease: Release?
+
+    @ObservationIgnored private lazy var prewarmer = UpdatePrewarmer(clock: app?.composition.clock ?? LiveScheduler.shared)
+
+    // MARK: Cra.app replaced while it runs
+
+    /// The version of the Cra.app on disk once it is another build than this running copy (InstalledBundle):
+    /// `brew upgrade --greedy` or a copy put over it. Its banner says "An update is ready!", as for Sparkle's.
+    private(set) var replacedBy: String?
+
+    /// This copy's version, read before anything could replace the bundle.
+    @ObservationIgnored private var runningBundle: InstalledBundle.Version?
+
+    @ObservationIgnored private var bundleCheck: ScheduledWork?
+
+    @ObservationIgnored private var bundleCheckClock: Scheduler?
+
+    @ObservationIgnored private var bundleCheckIsActive: @MainActor () -> Bool = { NSApp?.isActive ?? false }
+
+    @ObservationIgnored private var bundleObservers: [NSObjectProtocol] = []
+
+    /// "Downloads in progress" is up for Install and Relaunch.
+    @ObservationIgnored private var askingAboutDownloads = false
+}
+
+extension SoftwareUpdater {
     static let shared = SoftwareUpdater()
 
     struct Release: Equatable {
@@ -44,19 +139,15 @@ final class SoftwareUpdater: NSObject {
         case failed(String)
     }
 
-    private(set) var phase: Phase = .idle
-    /// Downloaded and waiting for a restart: "An update is ready!" in the sidebar.
-    private(set) var readyRelease: Release?
-    /// Found by a background check while automatic updates are off.
-    private(set) var foundRelease: Release?
-    /// The first launch after an update: "Cra Updated!" with See What's New.
-    private(set) var updatedTo: String?
     func debugUpdated(_ v: String?) { updatedTo = v }
+
     /// Shows the "An update is ready!" banner for `version` (screenshots, cra://debug?bannerReady=).
     func debugReady(_ version: String?) { readyRelease = version.map { Release(version: $0, build: $0) } }
-    /// The close button on a banner hides it until the next launch (Arc counts these in
-    /// autoUpdateBannerDismissalCount).
-    var bannerDismissed = false
+
+    /// Shows "New Cra Version Available" for `version` as a scheduled check found it, with no answer for Sparkle
+    /// pending, as after Sparkle ended its session (dismissUpdateInstallation): cra://debug?bannerFound= (#2002).
+    func debugFound(_ version: String?) { foundRelease = version.map { Release(version: $0, build: $0) } }
+
     /// What the "ready" banner says, and the toast says for a window whose sidebar is hidden.
     var notice: UpdateNotice? {
         UpdateNotice.current(ready: readyRelease?.version ?? replacedBy, found: foundRelease?.version, dismissed: bannerDismissed)
@@ -72,52 +163,18 @@ final class SoftwareUpdater: NSObject {
         case .available: showFoundUpdate()
         }
     }
-    /// Arc's "Automatically update my Arc" (Dia: "Automatically update Dia"): download in
-    /// the background and restart while the user is away. Off, a found update only shows a
-    /// banner. Stored by Sparkle as SUAutomaticallyUpdate.
-    var automaticallyUpdates = true {
-        didSet { updater?.automaticallyDownloadsUpdates = automaticallyUpdates }
-    }
-    private(set) var isAvailable = false
-    /// New or Stable (GitHub #476), each Mac's own, kept beside Sparkle's settings. A change takes effect at the next
-    /// check, which Sparkle moves up to a moment from now.
-    var channel = UpdateChannel(stored: UserDefaults.standard.string(forKey: Keys.channel)) {
-        didSet {
-            guard channel != oldValue else { return }
-            UserDefaults.standard.set(channel.rawValue, forKey: Keys.channel)
-            CraLog.note("update channel \(channel.rawValue), feed \(feedURL ?? "none")")
-            updater?.resetUpdateCycleAfterShortDelay()
-            lookUpStable()
-        }
-    }
-    /// The Stable release while it is older than this build. Sparkle never installs an older version, so a Mac that
-    /// switched to Stable stays where it is until Stable passes it, and Settings offers Stable's disk image instead.
-    private(set) var olderStable: AppcastRelease?
+
     /// Settings ▸ Advanced, next to Check for Updates: when Sparkle last looked.
     var lastCheckSummary: String {
         guard isAvailable else { return "Development builds don’t update." }
         guard let date = updater?.lastUpdateCheckDate else { return "Not checked yet." }
         return "Last checked " + RelativeDateTimeFormatter().localizedString(for: date, relativeTo: Date()) + "."
     }
-    /// This launch came from an automatic restart, so it should not take focus.
-    private(set) var launchedByAutoUpdate = false
 
     /// What's new on the "Cra updated!" card, tagged so the site can count visits from it.
-    static let releaseNotesURL = SiteLinks.tagged("https://github.com/zhengziyi0117/cra/releases", from: .whatsNew)
-    static let downloadURL = "https://github.com/zhengziyi0117/cra/releases/latest"
+    static let releaseNotesURL = UpdatedCardRow.whatsNew.url
 
-    @ObservationIgnored private var updater: SPUUpdater?
-    @ObservationIgnored private weak var app: AppDelegate?
-    @ObservationIgnored private var window: UpdaterWindowController?
-    @ObservationIgnored private var installNow: (() -> Void)?
-    @ObservationIgnored private var choiceReply: ((SPUUserUpdateChoice) -> Void)?
-    @ObservationIgnored private var cancellation: (() -> Void)?
-    @ObservationIgnored private var acknowledgement: (() -> Void)?
-    @ObservationIgnored private var autoRestartTimer: ScheduledWork?
-    @ObservationIgnored private var inactiveSince: Date?
-    /// The last release Sparkle offered, so a staged copy of it can be found (showReady has no item).
-    @ObservationIgnored private var offeredBuild: String?
-    @ObservationIgnored private lazy var prewarmer = UpdatePrewarmer(clock: app?.composition.clock ?? LiveScheduler.shared)
+    static let downloadURL = "https://github.com/zhengziyi0117/cra/releases/latest"
 
     private enum Keys {
         static let pendingBuild = "updateSummaryPendingBuild"
@@ -127,6 +184,7 @@ final class SoftwareUpdater: NSObject {
 
     /// Arc's feed override: a feed URL for testing (e.g. a local appcast).
     private var feedOverride: String? { ProcessInfo.processInfo.environment["CRA_UPDATE_FEED"] }
+
     /// The feed this Mac's channel reads: the build's own (or the test's), or Stable's beside it.
     private var feedURL: String? {
         (feedOverride ?? Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String).map(channel.feedURL(from:))
@@ -148,6 +206,7 @@ final class SoftwareUpdater: NSObject {
             CraLog.note("stable release \(stable?.version ?? "none"), older than this build: \(self.olderStable == nil ? "no" : "yes")")
         }
     }
+
     /// Shortens every wait of the automatic restart to this many seconds, for testing.
     private var quickRestart: TimeInterval? { ProcessInfo.processInfo.environment["CRA_UPDATE_IDLE_SECONDS"].flatMap(TimeInterval.init) }
 
@@ -187,38 +246,68 @@ final class SoftwareUpdater: NSObject {
         if !NSApp.isActive { inactiveSince = Date() }
     }
 
-    // MARK: Cra.app replaced while it runs
-
-    /// The version of the Cra.app on disk once it is another build than this running copy (InstalledBundle):
-    /// `brew upgrade --greedy` or a copy put over it. Its banner says "An update is ready!", as for Sparkle's.
-    private(set) var replacedBy: String?
-    /// This copy's version, read before anything could replace the bundle.
-    @ObservationIgnored private var runningBundle: InstalledBundle.Version?
-    @ObservationIgnored private var bundleCheck: ScheduledWork?
-
     /// Development builds too: scripts/build.sh replaces build/Cra.app under a running copy the same way.
     private func watchInstalledBundle(clock: Scheduler) {
         let info = Bundle.main.infoDictionary
-        runningBundle = (info?["CFBundleShortVersionString"] as? String).flatMap { short in
+        let version = (info?["CFBundleShortVersionString"] as? String).flatMap { short in
             (info?["CFBundleVersion"] as? String).map { InstalledBundle.Version(short: short, build: $0) }
         }
-        bundleCheck = clock.every(30) { [weak self] in self?.checkInstalledBundle() }
-        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.checkInstalledBundle() }
+        watchInstalledBundle(clock: clock, running: version)
+    }
+
+    func watchInstalledBundle(clock: Scheduler, running: InstalledBundle.Version?,
+                              isActive: @escaping @MainActor () -> Bool = { NSApp?.isActive ?? false }) {
+        bundleObservers.forEach(NotificationCenter.default.removeObserver)
+        bundleObservers.removeAll()
+        bundleCheck?.cancel()
+        bundleCheck = nil
+        runningBundle = running
+        bundleCheckClock = clock
+        bundleCheckIsActive = isActive
+        guard runningBundle != nil else { return }
+        updateBundleCheckTimer(active: isActive())
+        let nc = NotificationCenter.default
+        bundleObservers = [
+            nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.updateBundleCheckTimer(active: true)
+                    self?.checkInstalledBundle()
+                }
+            },
+            nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateBundleCheckTimer(active: false) }
+            },
+        ]
+    }
+
+    private func updateBundleCheckTimer(active: Bool) {
+        if active {
+            guard bundleCheck == nil, runningBundle != nil, let clock = bundleCheckClock else { return }
+            bundleCheck = clock.every(30) { [weak self] in
+                guard let self, self.bundleCheckIsActive() else { return }
+                self.checkInstalledBundle()
+            }
+        } else {
+            bundleCheck?.cancel()
+            bundleCheck = nil
         }
     }
 
-    /// Reads Cra.app's Info.plist on disk: every 30 s, when Cra comes forward, and at once when a page's
-    /// process ended (PerfCEF): one that can't start is how a replaced bundle shows itself first.
+    /// Reads Cra.app's Info.plist on disk: every 30 s while active, when Cra comes forward, and at once when a page's
+    /// process ended (PerfEngine): one that can't start is how a replaced bundle shows itself first.
     func checkInstalledBundle() {
         guard let runningBundle else { return }
         let plist = Bundle.main.bundleURL.appendingPathComponent("Contents/Info.plist")
-        let onDisk = (try? Data(contentsOf: plist)).flatMap(InstalledBundle.Version.init(infoPlist:))
-        let version = InstalledBundle.replacement(running: runningBundle, onDisk: onDisk)
-        guard version != replacedBy else { return }
-        replacedBy = version
-        if let version {
-            CraLog.note("updater: Cra.app on disk is \(version) (\(onDisk?.build ?? "")), not this copy; restart offered")
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let onDisk = (try? Data(contentsOf: plist)).flatMap(InstalledBundle.Version.init(infoPlist:))
+            let version = InstalledBundle.replacement(running: runningBundle, onDisk: onDisk)
+            DispatchQueue.main.async {
+                guard let self, version != self.replacedBy else { return }
+                self.replacedBy = version
+                if let version {
+                    CraLog.note("updater: Cra.app on disk is \(version) (\(onDisk?.build ?? "")), not this copy; restart offered")
+                }
+            }
         }
     }
 
@@ -262,9 +351,6 @@ final class SoftwareUpdater: NSObject {
         }
     }
 
-    /// "Downloads in progress" is up for Install and Relaunch.
-    @ObservationIgnored private var askingAboutDownloads = false
-
     private func restartIntoUpdate() {
         if let reply = choiceReply {
             choiceReply = nil
@@ -304,31 +390,53 @@ final class SoftwareUpdater: NSObject {
     }
 
     /// The banner's close button. A found update is answered "later" so Sparkle goes back
-    /// to its schedule; the others hide until the next launch.
+    /// to its schedule; the others hide until the next launch. The found one goes whether or
+    /// not Sparkle still waits for that answer: once its session was over there was nothing to
+    /// answer, and the banner couldn't be dismissed (#2002).
     func dismissBanner() {
         if readyRelease != nil {
             bannerDismissed = true
         } else if foundRelease != nil {
             dismissWindowAction()
+            foundRelease = nil
         } else {
             updatedTo = nil
         }
     }
 
-    static let sponsorsURL = "https://github.com/sponsors/VictorKildahl"
-
     /// The updated banner's "Sponsor Cra" row (Arc's "Gift Arc").
     func openSponsors() {
-        guard let app else { return }
-        app.store.createTab(url: Self.sponsorsURL, select: true)
-        app.main.showWindow(nil)
+        openCardRow(.sponsor)
+    }
+
+    /// The updated banner's "Star on GitHub" row (in Arc's referral row's place). Once clicked
+    /// it doesn't come back on later updates.
+    func openRepository() {
+        app?.store.settings.answerStarRow()
+        openCardRow(.star)
     }
 
     /// The updated banner's "What's new" row. The card stays so Sponsor Cra is still there
     /// after reading; only its ✕ (or the next launch) puts it away.
     func openReleaseNotes() {
+        openCardRow(.whatsNew)
+    }
+
+    /// A card row's page in a new tab, through Air Traffic Control (#1334): a route to a space opens it there and
+    /// the window goes along, as for a URL typed in ⌘T; otherwise the space in use, where a redirect to a routed
+    /// address (the site's go/ links on to GitHub) moves it as it moves a link from another app.
+    private func openCardRow(_ row: UpdatedCardRow) {
         guard let app else { return }
-        app.store.createTab(url: Self.releaseNotesURL, select: true)
+        let store = app.store
+        if let space = row.routedSpace(store.settings), store.space(space) != nil, !store.isStandalone(space: space) {
+            let window = app.useNormalWindow(forSpace: space)
+            store.createTab(url: row.url, in: space, select: true, window: window.windowID)
+            CraLog.note("updated card link: \(row.url) opens in its route's space \(store.space(space)?.title ?? "?")")
+        } else {
+            let window = app.useNormalWindow()
+            let tab = store.createTab(url: row.url, select: true, window: window.windowID)
+            window.browsers.beginRedirectRouting(for: tab.id, space: store.focusedSpaceID(window: window.windowID))
+        }
         app.main.showWindow(nil)
     }
 
@@ -348,6 +456,29 @@ final class SoftwareUpdater: NSObject {
     /// clicked the way a person's click arrives (an event through the window, so through SwiftUI's button), and once
     /// "Downloads in progress" asks, `button` clicked the same way. Logs the window the question hangs from and
     /// whether the answer got through (X, 17 Nov 2026: over the updater window neither button answered).
+    /// `cra://debug?updaterOffer=<label>&phase=offer|checking`: the updater window offering a release whose appcast
+    /// carries its notes (no request leaves the Mac), or checking, then "updater window <label>: <w>x<h> <phase>"
+    /// once SwiftUI has sized it, and the window closed. The offer has Arc's changelog column beside the
+    /// controls; every other state stays the 270 pt column (#1890).
+    func debugUpdaterWindow(label: String, offer: Bool) {
+        if offer {
+            var release = Release(version: "9.9.9", build: "999999999999")
+            release.notesHTML = "<ul><li>One change</li><li>Another change</li></ul>"
+            offeredRelease = release
+            phase = .found(release, downloaded: false)
+        } else {
+            phase = .checking
+        }
+        showWindow()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, let w = window?.window else { CraLog.note("updater window \(label): none"); return }
+            CraLog.note("updater window \(label): \(Int(w.frame.width))x\(Int(w.frame.height)) \(offer ? "offer" : "checking")")
+            phase = .idle
+            offeredRelease = nil
+            window?.close()
+        }
+    }
+
     func debugRelaunchClick(answer: String) {
         let label = "updater relaunch \(answer)"
         phase = .readyToInstall
@@ -478,7 +609,7 @@ extension SoftwareUpdater: SPUUserDriver {
         cancellation = nil
         choiceReply = reply
         let release = Release(appcastItem)
-        offeredBuild = release.build
+        offeredRelease = release
         phase = .found(release, downloaded: state.stage != .notDownloaded)
         if state.userInitiated {
             showWindow()
@@ -492,6 +623,8 @@ extension SoftwareUpdater: SPUUserDriver {
         let html = String(data: downloadData.data, encoding: .utf8)
         if case .found(var r, let downloaded) = phase, let html {
             r.notesHTML = html
+            offeredRelease = r
+            if foundRelease?.build == r.build { foundRelease = r }
             phase = .found(r, downloaded: downloaded)
         }
     }
@@ -540,7 +673,7 @@ extension SoftwareUpdater: SPUUserDriver {
     func showReady(toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void) {
         choiceReply = reply
         phase = .readyToInstall
-        if let build = offeredBuild ?? readyRelease?.build { prewarmer.staged(build: build) }
+        if let build = offeredRelease?.build ?? readyRelease?.build { prewarmer.staged(build: build) }
     }
 
     func showInstallingUpdate(withApplicationTerminated applicationTerminated: Bool,

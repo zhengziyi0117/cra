@@ -6,12 +6,16 @@ import CoreGraphics
 ///
 /// The plan says, for the sidebar's rows in order, where each card starts and ends, how far in each row sits (a pad
 /// per card it is on) and the room added above a folder that opens a card and below the last row of one, so a card's
-/// edge never touches the row next to it.
+/// edge never touches the row next to it, and `between` more where one card ends and the next starts.
 public enum SidebarFolderCards {
     /// Between a card's edge and the rows on it, on each side, in points.
     public static let pad: CGFloat = 4
     /// A card's corner radius at the outside; a card inside another rounds `pad` less, so the curves stay parallel.
     public static let radius: CGFloat = 10
+    /// Room added under a card that a card starts right after, on top of the rows' spacing, so two open folders one
+    /// after the other (or side by side on a card) are two cards and not one long one. With the rows' 1 pt, the two
+    /// cards' edges are 6 pt apart, Dia 1.60.1's room between two tab group cards (12 px at 2x, Discussion #1511).
+    public static let between: CGFloat = 5
 
     public struct Card: Equatable, Sendable {
         /// The folder's row and the last row on the card.
@@ -26,7 +30,14 @@ public enum SidebarFolderCards {
             self.first = first; self.last = last; self.level = level; self.bottomPads = bottomPads
         }
 
-        public var cornerRadius: CGFloat { max(4, SidebarFolderCards.radius - CGFloat(level) * SidebarFolderCards.pad) }
+        public var cornerRadius: CGFloat { SidebarFolderCards.cornerRadius(level: level) }
+    }
+
+    /// The corner radius of a card `level` cards deep: `pad` less per level, so the curves stay parallel, and never
+    /// under 4 pt. `roundness` (Settings ▸ Design ▸ Sidebar ▸ Tab size ▸ Corners) scales the outside card's corner and that floor;
+    /// the cards inside stay concentric with it.
+    public static func cornerRadius(level: Int, roundness: CornerRoundness = .arc) -> CGFloat {
+        max(roundness.radius(arc: 4), CornerRoundness.concentric(outer: roundness.radius(arc: radius), inset: CGFloat(level) * pad))
     }
 
     public struct Plan: Equatable, Sendable {
@@ -50,7 +61,8 @@ public enum SidebarFolderCards {
                         inset: Array(repeating: 0, count: n))
         var stack: [(first: Int, depth: Int)] = []
 
-        func close(while ends: (Int) -> Bool, at last: Int) {
+        @discardableResult
+        func close(while ends: (Int) -> Bool, at last: Int) -> Int {
             var closed = 0
             while let top = stack.last, ends(top.depth) {
                 stack.removeLast()
@@ -58,6 +70,7 @@ public enum SidebarFolderCards {
                 plan.cards.append(Card(first: top.first, last: last, level: stack.count, bottomPads: closed))
             }
             if closed > 0, last >= 0 { plan.below[last] += pad * CGFloat(closed) }
+            return closed
         }
 
         for i in 0..<n {
@@ -65,8 +78,10 @@ public enum SidebarFolderCards {
                 close(while: { _ in true }, at: i - 1)
                 continue
             }
-            close(while: { $0 >= d }, at: i - 1)
+            let ended = close(while: { $0 >= d }, at: i - 1)
             if i < open.count, open[i] {
+                // A card ended on the row above, at the level this one takes: keep the two apart.
+                if ended > 0 { plan.below[i - 1] += between }
                 stack.append((i, d))
                 plan.above[i] += pad
             }
@@ -77,12 +92,17 @@ public enum SidebarFolderCards {
         return plan
     }
 
-    /// A card's frame from its rows' laid-out frames (y down, as the sidebar's list): `area` is the rows' full width.
-    public static func frame(of card: Card, rows: [CGRect], area: CGRect) -> CGRect {
+    /// A card's frame from its rows' laid-out frames (y down, as the sidebar's list): `area` is the rows' full width,
+    /// `indent` a nested row's step in. A card inside another starts where its parent's rows start their fill, a pad
+    /// and an indent further in per level, so the cards step in as the folders' rows do; on the right it ends a pad in
+    /// per level, with its rows. Dia 1.58.1 starts a group inside a group the same way: under its parent's tabs, one
+    /// level in, and a little inside on the right (a 2x capture, 3 Dec 2026).
+    public static func frame(of card: Card, rows: [CGRect], area: CGRect, indent: CGFloat) -> CGRect {
         guard rows.indices.contains(card.first), rows.indices.contains(card.last) else { return .zero }
-        let x = area.minX + CGFloat(card.level) * pad
+        let left = CGFloat(card.level) * (pad + indent)
+        let right = CGFloat(card.level) * pad
         let top = rows[card.first].minY - pad
         let bottom = rows[card.last].maxY + CGFloat(card.bottomPads) * pad
-        return CGRect(x: x, y: top, width: max(0, area.width - 2 * CGFloat(card.level) * pad), height: max(0, bottom - top))
+        return CGRect(x: area.minX + left, y: top, width: max(0, area.width - left - right), height: max(0, bottom - top))
     }
 }

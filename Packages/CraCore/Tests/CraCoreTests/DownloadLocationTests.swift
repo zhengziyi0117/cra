@@ -33,6 +33,23 @@ struct DownloadLocationTests {
         #expect(s.downloadLocations.isEmpty)
     }
 
+    /// Test runs (scripts/scenario.sh) name a Downloads folder of their own, so a test copy never saves into the real
+    /// ~/Downloads (away.bin and here.bin landed there, 9 Dec 2026). Anything but an absolute path is ignored.
+    @Test func aTestRunsDownloadsFolderReplacesTheUsers() {
+        let key = DownloadsFolder.environmentKey
+        #expect(key == "CRA_TEST_DOWNLOADS_DIR")
+        #expect(DownloadsFolder.url(environment: [:], system: downloads) == downloads)
+        #expect(DownloadsFolder.url(environment: [key: "/private/tmp/run/home/Downloads"], system: downloads).path == "/private/tmp/run/home/Downloads")
+        #expect(DownloadsFolder.url(environment: [key: ""], system: downloads) == downloads)
+        #expect(DownloadsFolder.url(environment: [key: "relative/Downloads"], system: downloads) == downloads)
+        // A profile without a folder of its own saves there.
+        let run = DownloadsFolder.url(environment: [key: "/private/tmp/run/home/Downloads"], system: downloads)
+        #expect(DownloadLocation().folderURL(downloads: run) { _ in true } == run)
+        // This process's reads its own environment.
+        let system = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+        #expect(DownloadsFolder.current == DownloadsFolder.url(environment: ProcessInfo.processInfo.environment, system: system))
+    }
+
     @Test(.bug("https://github.com/VictorKildahl/cra/issues/190")) func aMissingFolderFallsBackToDownloads() {
         let l = DownloadLocation(folder: "/Volumes/Unplugged")
         #expect(l.folderURL(downloads: downloads) { _ in false } == downloads)
@@ -96,6 +113,33 @@ struct DownloadLocationTests {
         let url = DownloadFileName.unique(suggested, in: downloads) { _ in false }
         #expect(url.lastPathComponent == saved)
         #expect(url.deletingLastPathComponent().path == downloads.path)
+    }
+
+    /// An extension's chrome.downloads.download({ filename: "Folder/Sub/file.jpg" }) is "a file path relative to the
+    /// Downloads directory": Chrome, Arc, Dia and Brave save it in those folders, making them (#1982). Cra saved
+    /// file.jpg in the download folder. Nothing leaves the folder: "..", "." and empty parts are dropped, and each folder's
+    /// name is cleaned as a file's is (no leading dot, ":" as "-").
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1982"), arguments: [
+        ("Pinterest Pins/ui animation 2026-12-18/01_pin.jpg", "Pinterest Pins/ui animation 2026-12-18/01_pin.jpg"),
+        ("report.pdf", "report.pdf"),
+        ("../../.ssh/config", "ssh/config"),
+        ("a/../../b.txt", "a/b.txt"),
+        ("/abs//./x.png", "abs/x.png"),
+        (".git/a:b/.c.txt", "git/a-b/c.txt"),
+        ("folder/", "folder/download"),
+        ("", "download"),
+    ])
+    func extensionFolders(suggested: String, saved: String) {
+        let url = DownloadFileName.unique(relative: suggested, in: downloads) { _ in false }
+        #expect(url.path == downloads.appendingPathComponent(saved).path)
+        #expect(url.path.hasPrefix(downloads.path + "/"))
+    }
+
+    /// A name taken in the subfolder gets its number there, as in the download folder.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1982"))
+    func extensionFolderNamesGetANumber() {
+        let taken: Set = ["/Users/me/Downloads/Pins/01.jpg"]
+        #expect(DownloadFileName.unique(relative: "Pins/01.jpg", in: downloads) { taken.contains($0) }.path == "/Users/me/Downloads/Pins/01 (1).jpg")
     }
 
     @Test func takenNamesGetANumber() {

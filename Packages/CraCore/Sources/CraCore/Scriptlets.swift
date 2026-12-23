@@ -131,43 +131,57 @@ public enum Scriptlets {
         return Rule(hosts: scopes.only.isEmpty ? [""] : scopes.only, excluded: scopes.unless, call: call, exception: exception)
     }
 
-    /// uBlock Origin's argument list: split at commas outside quotes, `\,` an escaped comma, each trimmed, and an
-    /// argument quoted in '…', "…" or `…` keeps its commas.
+    /// uBlock Origin's argument list (its ArgListParser): split at commas, `\,` an escaped comma, each trimmed. An
+    /// argument in '…', "…" or `…` keeps its commas and loses the quotes, `\'` inside it a quote, but only when the
+    /// closing quote ends the argument: `"features":[…` is plain text, quotes and all (#1549).
     public static func arguments(_ inner: String) -> [String] {
+        let s = Array(inner)
         var out: [String] = []
-        var current = ""
-        var quote: Character?
-        var escaped = false
-        var atStart = true
-        for c in inner {
-            if escaped {
-                if c != "," { current.append("\\") }
-                current.append(c)
-                escaped = false
-                continue
+        var i = 0
+        while true {
+            while i < s.count, s[i].isWhitespace { i += 1 }
+            if i < s.count, s[i] == "'" || s[i] == "\"" || s[i] == "`", let close = unescaped(s[i], in: s, from: i + 1) {
+                var after = close + 1
+                while after < s.count, s[after].isWhitespace { after += 1 }
+                if after == s.count || s[after] == "," {
+                    out.append(unescaping(s[i], in: s[(i + 1)..<close]))
+                    if after == s.count { return out }
+                    i = after + 1
+                    continue
+                }
             }
-            if c == "\\" { escaped = true; continue }
-            if let q = quote {
-                if c == q { quote = nil } else { current.append(c) }
-                continue
-            }
-            if atStart, c == "'" || c == "\"" || c == "`" {
-                quote = c
-                atStart = false
-                continue
-            }
-            if c == "," {
-                out.append(current.trimmingCharacters(in: .whitespaces))
-                current = ""
-                atStart = true
-                continue
-            }
-            if atStart, c == " " { continue }
-            atStart = false
-            current.append(c)
+            let end = unescaped(",", in: s, from: i) ?? s.count
+            out.append(unescaping(",", in: s[i..<end]).trimmingCharacters(in: .whitespaces))
+            if end == s.count { return out }
+            i = end + 1
         }
-        if escaped { current.append("\\") }
-        out.append(current.trimmingCharacters(in: .whitespaces))
+    }
+
+    /// Where `c` comes next in `s` from `start`, past any after an odd run of backslashes.
+    private static func unescaped(_ c: Character, in s: [Character], from start: Int) -> Int? {
+        var k = start
+        while k < s.count {
+            if s[k] == "\\" { k += 2; continue }
+            if s[k] == c { return k }
+            k += 1
+        }
+        return nil
+    }
+
+    /// `\c` becomes `c`; every other backslash stays for the scriptlet (a regex's `\d`, `\/`).
+    private static func unescaping(_ c: Character, in part: ArraySlice<Character>) -> String {
+        var out = ""
+        var k = part.startIndex
+        while k < part.endIndex {
+            if part[k] == "\\", k + 1 < part.endIndex {
+                if part[k + 1] != c { out.append("\\") }
+                out.append(part[k + 1])
+                k += 2
+                continue
+            }
+            out.append(part[k])
+            k += 1
+        }
         return out
     }
 
@@ -313,6 +327,36 @@ public struct ScriptletTable: Equatable, Sendable {
         }
         for host in exceptions.keys.sorted() { x += host + "\t" + encode(exceptions[host] ?? []) + "\n" }
         return encode(["h": h, "r": r, "x": x, "e": e, "p": paused] as [String: Any])
+    }
+
+    /// Small JS host check when `tableJSON` targets at most 24 host keys and has no global `""` rule, so
+    /// non-matching frames skip running the scriptlets runtime (and JavaScriptCore skips compiling it).
+    /// Returns `"false"` for a table with no host lines, and `nil` when no gate applies or `gate` is empty.
+    public static func hostGateExpression(for tableJSON: String, gate: String) -> String? {
+        let fn = gate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !fn.isEmpty,
+              let data = tableJSON.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let h = obj["h"] as? String else { return nil }
+        var exact: [String] = []
+        var wildcard: [String] = []
+        for rawLine in h.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard let tab = rawLine.firstIndex(of: "\t") else { continue }
+            let key = String(rawLine[..<tab])
+            if key.isEmpty { return nil }
+            if key.hasSuffix(".*") {
+                wildcard.append(String(key.dropLast(2)))
+            } else {
+                exact.append(key)
+            }
+            if exact.count + wildcard.count > 24 { return nil }
+        }
+        guard !exact.isEmpty || !wildcard.isEmpty else { return "false" }
+        guard let exData = try? JSONSerialization.data(withJSONObject: exact),
+              let wcData = try? JSONSerialization.data(withJSONObject: wildcard),
+              let exJS = String(data: exData, encoding: .utf8),
+              let wcJS = String(data: wcData, encoding: .utf8) else { return nil }
+        return fn + "(" + exJS + "," + wcJS + ")"
     }
 
     public var isEmpty: Bool { calls.isEmpty }

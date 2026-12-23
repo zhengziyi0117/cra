@@ -1,5 +1,5 @@
 import AppKit
-import CraCEF
+import CraEngine
 
 /// Which engine draws a page, and the factory every page browser comes from
 /// (ProtectedMediaSites has the rules; docs/protected-media.md the why).
@@ -16,6 +16,9 @@ protocol WebKitPageDelegate: AnyObject {
     /// The system Picture in Picture window's back-to-tab button was pressed for this page's
     /// video: WebKit is about to put the video back in the page.
     func webKitPageReturnsFromPictureInPicture(_ browser: CraBrowser)
+    /// A link the page opens in a new tab: a ⌘-click, a middle click, a ⇧⌘- or ⇧-click, a target=_blank link. A Chromium
+    /// page makes that tab itself and Cra places it as the page's new tab (popupHostForURL); this one goes to the same places.
+    func webKitPage(_ browser: CraBrowser, opensLinkTabWithURL url: String, inBackground background: Bool)
 }
 
 @MainActor
@@ -38,15 +41,16 @@ enum PageEngines {
     private static func load() -> ProtectedMediaSites {
         let env = ProcessInfo.processInfo.environment
         let enabled = env["CRA_WEBKIT_DRM"].map { $0 != "0" } ?? (UserDefaults.standard.object(forKey: "webKitProtectedMedia") as? Bool ?? true)
-        let extra = (env["CRA_WEBKIT_HOSTS"] ?? "").split(separator: ",").map(String.init) + choices.added
+        let extra = (env["CRA_WEBKIT_HOSTS"] ?? "").split(separator: ",").map(String.init)
         // CRA_MIXED_HOSTS=<host,host>: a test's own sites with protected videos among ordinary ones.
         let mixed = (env["CRA_MIXED_HOSTS"] ?? "").split(separator: ",").map(String.init)
-        return ProtectedMediaSites(isEnabled: enabled, extraHosts: extra, removedHosts: choices.removed, mixedHosts: mixed)
+        return ProtectedMediaSites(choices: choices, isEnabled: enabled, extraHosts: extra, mixedHosts: mixed)
     }
 
     /// The pages of mixed sites (YouTube) that asked for Widevine, moved to WebKit for one video
     /// or were left in Chromium, by tab (ProtectedVideoPages). BrowserManager moves the pages.
     static var videoPages = ProtectedVideoPages()
+    static var overrides = PageEngineOverrides()
 
     /// The prompt's Always for a mixed site, or the Site Control Center taking it back: kept in
     /// protected-media.json as `protectedVideos`.
@@ -58,7 +62,8 @@ enum PageEngines {
     /// The engine a page Cra opens at `url` in `tab` gets: WebKit for a listed site, and for the
     /// one video the tab's page was switched for.
     static func engine(for url: String, tab: UUID?) -> PageEngine {
-        sites.engine(for: url, switched: tab.flatMap { videoPages.switched[$0] })
+        if let tab, let engine = overrides.engine(tab: tab, url: url) { return engine }
+        return sites.engine(for: url, switched: tab.flatMap { videoPages.switched[$0] })
     }
 
     /// The user's choice for `url`'s site (the Site Control Center's switch), kept and in force at once.
@@ -66,6 +71,27 @@ enum PageEngines {
         choices = choices.choosing(engine, for: url)
         file.saveNow(choices)
         sites = load()
+    }
+
+    /// Settings' list of the sites with a chosen engine (#1203): `site`'s choice removed, so it opens in
+    /// the engine Cra picks by itself from the next page on. Pages open now stay where they are.
+    static func forget(_ site: String) {
+        choices = choices.forgetting(site)
+        file.saveNow(choices)
+        sites = load()
+    }
+
+    /// Settings ▸ General ▸ Web engine: the engine every web page gets unless a rule picks one
+    /// (`ProtectedMediaSites.defaultEngine`), kept and in force from the next page on. A Chromium page
+    /// moves when it next navigates; a WebKit page stays until Cra opens it again.
+    static var defaultEngine: PageEngine { choices.defaultEngine }
+
+    static func setDefaultEngine(_ engine: PageEngine) {
+        guard engine != choices.defaultEngine else { return }
+        choices.defaultEngine = engine
+        file.saveNow(choices)
+        sites = load()
+        CraLog.note("web engine: \(engine.rawValue)")
     }
 
     /// Whether `service`'s "plays with Safari's engine" toast was closed with its ✕.
@@ -95,13 +121,14 @@ enum PageEngines {
     static func isInOwnFullscreen(_ browser: CraBrowser) -> Bool { (browser as? WebKitBrowser)?.isContentFullscreen == true }
 
     /// A page browser for `url` in the engine the rules pick. A popup host (`url` nil) takes its
-    /// opener's engine: WebKit can only hand a popup to a web view it made, CEF to a CraBrowser.
+    /// opener's engine: WebKit can only hand a popup to a web view it made, Chromium to a page of its own.
     /// `history`: the tab's saved back and forward list (PageHistory, #273); the page opens with
     /// it when it ends at `url` and that engine wrote it.
     /// `tab`: the tab the page is for, whose page may have been switched to WebKit for one video
     /// (`videoPages`); such a page seeks to where the video was once, when its address has no time.
     static func makeBrowser(frame: NSRect, url: String?, delegate: CraBrowserDelegate?, incognito: Bool,
-                            profilePath: String?, opener: CraBrowser? = nil, history: PageHistory? = nil, tab: UUID? = nil) -> CraBrowser {
+                            profilePath: String?, opener: CraBrowser? = nil, history: PageHistory? = nil, tab: UUID? = nil,
+                            duplicating source: CraBrowser? = nil) -> CraBrowser {
         // An easel's address (Arc's Easels): its canvas, not a page.
         if let url, let page = nativePage?(frame, url, delegate, incognito, profilePath) { return page }
         let engine = url.map { self.engine(for: $0, tab: tab) } ?? opener.map(engine(of:)) ?? .chromium
@@ -118,6 +145,10 @@ enum PageEngines {
                 ?? (opener as? WebKitBrowser)?.serviceName ?? ""
             return page
         case .chromium:
+            if let url, let source {
+                return CraBrowser(frame: frame, url: url, delegate: delegate, incognito: incognito,
+                                  profilePath: profilePath, duplicating: source)
+            }
             guard let url, let restored else {
                 return CraBrowser(frame: frame, url: url, delegate: delegate, incognito: incognito, profilePath: profilePath)
             }
@@ -139,7 +170,7 @@ enum PageEngines {
     static func savesHistory(_ browser: CraBrowser) -> Bool { !(browser is NativePage) }
 
     /// Whether a navigation `browser` is about to make has to happen in the other engine.
-    /// Chromium asks for every main-frame request (CraCEF's OnBeforeBrowse); WebKit only for
+    /// Chromium asks for every main-frame request (CraEngine's OnBeforeBrowse); WebKit only for
     /// addresses Cra loads (-loadURL:), never for the page's own navigations.
     /// `tab`: the page's tab; a page switched to WebKit for one video stays for that video's address.
     static func handoffTarget(from browser: CraBrowser, to url: String, method: String, tab: UUID? = nil) -> PageEngine? {
@@ -147,7 +178,10 @@ enum PageEngines {
         if let page = browser as? NativePage { return page.owns(url) ? nil : sites.engine(for: url) }
         let current = engine(of: browser)
         switch current {
-        case .chromium: return sites.handoff(from: current, to: url, method: method)
+        case .chromium:
+            // A forced Chromium page must not bounce straight back to WebKit on its initial GET.
+            if let tab, overrides.engine(tab: tab, url: url) == .chromium { return nil }
+            return sites.handoff(from: current, to: url, method: method)
         case .webKit:
             let wanted = engine(for: url, tab: tab)
             return wanted == current ? nil : wanted

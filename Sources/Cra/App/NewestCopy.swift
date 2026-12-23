@@ -39,8 +39,9 @@ enum NewestCopy {
         let open = Process()
         open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         open.arguments = [newer.url.path]
+        let ended = ProcessExit(open)
         guard (try? open.run()) != nil else { return }
-        open.waitUntilExit()
+        ended.wait()
         if open.terminationStatus == 0 { exit(0) }
     }
 
@@ -119,7 +120,7 @@ enum NewestCopy {
             && !p.contains("/.Trash/") && !p.contains("/AppTranslocation/")
     }
 
-    /// The signing team, checked without hashing every resource (CEF is large);
+    /// The signing team, checked without hashing every resource (Chrome's framework is large);
     /// Gatekeeper checks the whole bundle when it opens. nil for ad-hoc builds.
     private static func teamID(of bundle: URL) -> String? {
         var code: SecStaticCode?

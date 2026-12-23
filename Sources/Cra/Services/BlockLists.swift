@@ -1,4 +1,5 @@
-import CraCEF
+import CraCore
+import CraEngine
 import Foundation
 import Observation
 
@@ -9,47 +10,110 @@ import Observation
 @MainActor
 @Observable
 final class BlockLists {
-    static let shared = BlockLists()
-
     /// Fetched copies, by address.
     private(set) var cached: [String: CachedBlocklist] = [:]
+
     /// Addresses being fetched now.
     private(set) var fetching: Set<String> = []
+
     /// Why the last fetch of an address failed; a good fetch clears it.
     private(set) var failures: [String: String] = [:]
 
     @ObservationIgnored private var addresses: [String] = []
+
+    /// The lists Standard fetches for YouTube's rules (StandardYouTubeRules): fetched and kept like the person's own,
+    /// but only their YouTube rules run.
+    @ObservationIgnored private var youTubeSources: [String] = []
+
+    /// The list Standard fetches for its `$popup` rules (StandardPopupRules, EasyList): kept like the person's own, but
+    /// only its pop-up rules are used.
+    @ObservationIgnored private var popupSources: [String] = []
+
+    /// Every list fetched and kept: the person's, then Standard's YouTube and pop-up ones.
+    private var fetchedAddresses: [String] { addresses + standardSources }
+
+    /// The lists Standard fetches for its own use.
+    private var standardSources: [String] { youTubeSources + popupSources.filter { !youTubeSources.contains($0) } }
+
+    /// A scenario's local stand-in for StandardYouTubeRules.sources (a comma-separated list of addresses).
+    nonisolated private static let youTubeSourceOverride: [String]? = ProcessInfo.processInfo.environment["CRA_STANDARD_YOUTUBE_LISTS"]
+        .map { $0.split(separator: ",").map(String.init) }
+
+    /// A scenario's local stand-in for StandardPopupRules.sources.
+    nonisolated private static let popupSourceOverride: [String]? = ProcessInfo.processInfo.environment["CRA_STANDARD_POPUP_LISTS"]
+        .map { $0.split(separator: ",").map(String.init) }
+
     @ObservationIgnored private var started = false
+
     @ObservationIgnored private var loaded = false
+
+    @ObservationIgnored private var loadingKept: Set<String> = []
+
     private(set) var networkFailure: String?
+
     /// The rules in use and how many lists they come from (Settings ▸ Privacy ▸ Block lists); nil until
     /// the first set is built, and while a selection over Chromium's limit leaves the previous one active.
     private(set) var inUse: (rules: Int, lists: Int)?
+
     /// Each built-in list's rules ("adaway", "anudeep"), switched on or not.
     private(set) var builtInCounts: [String: BlockListCount] = [:]
+
     @ObservationIgnored private var refreshTimer: ScheduledWork?
+
     @ObservationIgnored private var clock: Scheduler = LiveScheduler.shared
+
     /// What the engine was last given: each address with its fetch date.
     @ObservationIgnored private var publishedKey: [String]?
+
     /// Reads and writes the folder and builds the engine's set, one job at a time.
     @ObservationIgnored private let queue = DispatchQueue(label: "dk.kildahl.cra.blocklists", qos: .utility)
+
+    @ObservationIgnored var hidingChanged: (() -> Void)?
+
+    @ObservationIgnored private var hiding = DesktopHidingRules(lines: [])
+
+    /// The lists' procedural hiding (#845), by host; their scriptlets go to FilterPageScripts.
+    @ObservationIgnored private var procedural = ProceduralTable()
+
+    /// The lists' `$popup` rules: the new tabs a page may not open (PopupFilters).
+    @ObservationIgnored private var popups = PopupFilters()
+
+    @ObservationIgnored private let styles = NSCache<NSString, NSString>()
+
+    @ObservationIgnored private var personal = ""
+
+    @ObservationIgnored private var bundledSources: [String] = []
+
+    @ObservationIgnored private var pausedHosts: Set<String> = []
+
+    /// The scriptlets last installed, so a paused site reaches the page script at once (setPausedHosts) instead of
+    /// after the whole set is built again, which takes seconds with the built-in lists on.
+    @ObservationIgnored private var scriptlets = ScriptletTable()
+
+    @ObservationIgnored private var hadSyncedOnce = false
+
+    @ObservationIgnored private var deferredConfirm: (() -> Void)?
+
+    private init() {
+        styles.totalCostLimit = 4 << 20
+        styles.countLimit = 32
+        ChromiumFilterLists.onDeferredBrowserWake = { [weak self] in
+            guard let self, let pending = self.deferredConfirm else { return }
+            self.deferredConfirm = nil
+            pending()
+        }
+    }
+}
+
+extension BlockLists {
+    static let shared = BlockLists()
 
     /// A list bigger than this isn't a block list.
     private static let maxBytes = 64 << 20
 
-    @ObservationIgnored var hidingChanged: (() -> Void)?
-    @ObservationIgnored private var hiding = DesktopHidingRules(lines: [])
-    /// The lists' procedural hiding (#845), by host; their scriptlets go to FilterPageScripts.
-    @ObservationIgnored private var procedural = ProceduralTable()
-    @ObservationIgnored private let styles = NSCache<NSString, NSString>()
-    @ObservationIgnored private var personal = ""
-    @ObservationIgnored private var bundledSources: [String] = []
-
     nonisolated(unsafe) private static var lastDomains: [String]? // only accessed on queue
 
     nonisolated(unsafe) private static var chromiumOwnsDomains = false // accessed on queue
-
-    @ObservationIgnored private var pausedHosts: Set<String> = []
 
     /// The last accepted inputs survive a restart with an oversized pending selection.
     private struct AcceptedFilters: Codable {
@@ -65,21 +129,29 @@ final class BlockLists {
     func setPausedHosts(_ hosts: Set<String>) {
         guard hosts != pausedHosts else { return }
         pausedHosts = hosts
-        if CraCEFRuntime.responds(to: NSSelectorFromString("setContentBlockingPausedHosts:")) {
-            CraCEFRuntime.setContentBlockingPausedHosts(hosts.sorted())
+        let table = scriptlets
+        let paused = hosts.sorted()
+        queue.async {
+            let json = table.json(paused: paused)
+            DispatchQueue.main.async { [self] in
+                if pausedHosts.sorted() == paused { FilterPageScripts.install(table: json) }
+            }
+        }
+        if CraEngineRuntime.responds(to: NSSelectorFromString("setContentBlockingPausedHosts:")) {
+            CraEngineRuntime.setContentBlockingPausedHosts(hosts.sorted())
         }
         hidingChanged?()
         publish()
     }
 
+    /// Whether a page at `opener` may not open a tab at `url`, by the lists' `$popup` rules; never from a paused site.
+    func blocksPopup(url: String, opener: String) -> Bool {
+        !isPaused(url: opener) && popups.blocks(url: url, opener: opener)
+    }
+
     func isPaused(url: String) -> Bool {
         guard let host = AppSettings.filterHost(url) else { return false }
         return pausedHosts.contains(host)
-    }
-
-    private init() {
-        styles.totalCostLimit = 4 << 20
-        styles.countLimit = 32
     }
 
     func setPersonal(_ text: String?) {
@@ -123,13 +195,18 @@ final class BlockLists {
             started = true
             self.clock = clock
             addresses = new
+            youTubeSources = wantedYouTubeSources()
+            popupSources = wantedPopupSources()
+            let reading = fetchedAddresses
+            loadingKept.formUnion(reading)
             queue.async {
-                let kept = new.compactMap { address in
+                let kept = reading.compactMap { address in
                     (try? String(contentsOf: Self.cacheURL(address), encoding: .utf8)).flatMap(CachedBlocklist.init(text:))
                 }
                 DispatchQueue.main.async { [self] in
+                    loadingKept.subtract(reading)
                     loaded = true
-                    for list in kept where addresses.contains(list.url) { cached[list.url] = list }
+                    for list in kept where fetchedAddresses.contains(list.url) { cached[list.url] = list }
                     publish()
                     refreshDue(atLaunch: true)
                 }
@@ -139,12 +216,14 @@ final class BlockLists {
         }
         let (removed, added) = CustomBlocklist.changes(from: addresses, to: new)
         addresses = new
-        for address in removed {
+        let stillFetched = wantedYouTubeSources() + wantedPopupSources()
+        for address in removed where !stillFetched.contains(address) {
             cached[address] = nil
             failures[address] = nil
             queue.async { try? FileManager.default.removeItem(at: Self.cacheURL(address)) }
             CraLog.note("block list \(Self.logName(address)) removed")
         }
+        updateStandardSources()
         publish()
         added.forEach { fetch($0) }
     }
@@ -152,7 +231,57 @@ final class BlockLists {
     func setBundledSources(_ sources: [String]) {
         guard bundledSources != sources else { return }
         bundledSources = sources
+        updateStandardSources()
         publish()
+    }
+
+    private func wantedYouTubeSources() -> [String] {
+        StandardYouTubeRules.addresses(builtInSources: bundledSources, subscribed: addresses,
+                                       sources: Self.youTubeSourceOverride ?? StandardYouTubeRules.sources)
+    }
+
+    private func wantedPopupSources() -> [String] {
+        StandardPopupRules.addresses(builtInSources: bundledSources, subscribed: addresses,
+                                     sources: Self.popupSourceOverride ?? StandardPopupRules.sources)
+    }
+
+    /// Standard's YouTube and pop-up lists follow the built-in lists: fetched when they come on, forgotten when they go
+    /// off, left to the person's own subscription while they have one (Strict).
+    private func updateStandardSources() {
+        guard started else { return }
+        let before = standardSources
+        youTubeSources = wantedYouTubeSources()
+        popupSources = wantedPopupSources()
+        let wanted = standardSources
+        guard wanted != before else { return }
+        let (removed, added) = CustomBlocklist.changes(from: before, to: wanted)
+        for address in removed where !addresses.contains(address) {
+            cached[address] = nil
+            failures[address] = nil
+            queue.async { try? FileManager.default.removeItem(at: Self.cacheURL(address)) }
+        }
+        let missing = added.filter { cached[$0] == nil && !loadingKept.contains($0) }
+        guard !missing.isEmpty else { return }
+        let atLaunch = !loaded
+        loadingKept.formUnion(missing)
+        queue.async {
+            let kept = missing.compactMap { address in
+                (try? String(contentsOf: Self.cacheURL(address), encoding: .utf8)).flatMap(CachedBlocklist.init(text:))
+            }
+            DispatchQueue.main.async { [self] in
+                loadingKept.subtract(missing)
+                var changed = false
+                for list in kept where fetchedAddresses.contains(list.url) && cached[list.url] == nil {
+                    cached[list.url] = list
+                    changed = true
+                }
+                if changed { publish() }
+                guard loaded else { return }
+                let active = missing.filter { fetchedAddresses.contains($0) }
+                CustomBlocklist.due(active, fetched: cached.filter { $0.value.hasNetworkSource }.mapValues(\.fetched),
+                                    now: clock.now, atLaunch: atLaunch).forEach { fetch($0) }
+            }
+        }
     }
 
     /// A fetched list's rules, as it applies on this engine; nil without a copy yet.
@@ -167,12 +296,13 @@ final class BlockLists {
 
     /// Fetches the lists that are old, or that have no copy yet.
     private func refreshDue(atLaunch: Bool) {
-        CustomBlocklist.due(addresses, fetched: cached.filter { $0.value.hasNetworkSource }.mapValues(\.fetched), now: clock.now, atLaunch: atLaunch).forEach { fetch($0) }
+        let eligible = fetchedAddresses.filter { !loadingKept.contains($0) }
+        CustomBlocklist.due(eligible, fetched: cached.filter { $0.value.hasNetworkSource }.mapValues(\.fetched), now: clock.now, atLaunch: atLaunch).forEach { fetch($0) }
     }
 
     /// Fetches (or reads) one list now. A failure keeps the copy it had.
     func fetch(_ address: String) {
-        guard addresses.contains(address), !fetching.contains(address), let url = URL(string: address) else { return }
+        guard fetchedAddresses.contains(address), !fetching.contains(address), let url = URL(string: address) else { return }
         fetching.insert(address)
         let fetchedAt = clock.now
         Task { [weak self] in
@@ -190,7 +320,7 @@ final class BlockLists {
 
     private func finish(_ address: String, _ result: Result<CachedBlocklist, BlockListError>) {
         fetching.remove(address)
-        guard addresses.contains(address) else { return }  // removed while it loaded
+        guard fetchedAddresses.contains(address) else { return }  // removed while it loaded
         switch result {
         case .success(let list):
             cached[address] = list
@@ -208,10 +338,12 @@ final class BlockLists {
     private func publish() {
         guard loaded else { return }
         let pauses = pausedHosts.sorted()
-        let key = [personal, bundledSources.joined(separator: ","), pauses.joined(separator: ",")] + CustomBlocklist.engineKey(addresses, fetched: cached.mapValues(\.fetched))
+        let key = [personal, bundledSources.joined(separator: ","), pauses.joined(separator: ",")] + CustomBlocklist.engineKey(fetchedAddresses, fetched: cached.mapValues(\.fetched))
         guard key != publishedKey else { return }
         publishedKey = key
         let lists = addresses.compactMap { cached[$0] }
+        let youTubeLists = youTubeSources.compactMap { cached[$0] }
+        let popupLists = popupSources.compactMap { cached[$0] }
         let personalText = personal
         let selected = bundledSources
         queue.async {
@@ -236,18 +368,31 @@ final class BlockLists {
                 #"##[class~="adContainer"][aria-label="Advertisement"]"#,
             ]
             let base = selected.flatMap { Self.bundled[$0] ?? [] }
+            // Standard's YouTube rules (uBlock Origin's, fetched while the built-in lists are on) run as their lists'.
+            let builtInPageRules = selected.isEmpty ? [] : youTubeLists.flatMap { list in
+                StandardYouTubeRules.rules(list).filter { ScriptletTable.counts($0, trusted: Scriptlets.isTrusted(source: list.url)) || Scriptlets.parse($0) == nil }
+            }
             let user = DesktopHidingRules.read(personalText, address: "", fetched: .distantPast)
             let sources = lists + [user]
             let lines = sources.flatMap(\.networkRules)
-            let useNetwork = ChromiumFilterLists.available && !lines.isEmpty
-            let hosts = useNetwork ? CustomBlocklist.merged([base] + sources.map(\.plainDomains)) : []
-            let candidate = AcceptedFilters(domains: CustomBlocklist.merged([base] + sources.map(\.domains)),
-                                            hiding: adRegions + sources.flatMap(\.hidingRules),
+            // Cra checks these itself when a page opens a tab, so Chromium's rule limit doesn't apply to them. Standard
+            // adds EasyList's (StandardPopupRules) while the built-in lists are on.
+            let standardPopupLines = selected.isEmpty ? [] : popupLists.flatMap(StandardPopupRules.rules)
+            let popupFilters = PopupFilters(lines: lines + standardPopupLines)
+            let mergedDomains = CustomBlocklist.merged([base] + sources.map(\.domains))
+            let hosts = ChromiumFilterLists.available ? (lines.isEmpty ? mergedDomains : CustomBlocklist.merged([base] + sources.map(\.plainDomains))) : []
+            let useNetwork = ChromiumFilterLists.available && (!lines.isEmpty || !hosts.isEmpty)
+            // Arm CraContentBlocker before compiling DNR/WebKit/scriptlet rules so bundled domains block during slow launches.
+            if !Self.chromiumOwnsDomains && lines.isEmpty && !mergedDomains.isEmpty {
+                Self.setNativeDomains(mergedDomains)
+            }
+            let candidate = AcceptedFilters(domains: mergedDomains,
+                                            hiding: adRegions + builtInPageRules + sources.flatMap(\.hidingRules),
                                             rules: useNetwork ? DesktopNetworkRules.compile(domains: hosts, lines: lines) : [])
             // WebKit pages get the same network rules as content-blocker lists (WebKitContentBlocking). Chromium's
-            // limit of 30,000 isn't WebKit's, so they get the whole selection, on the CEF engine too.
-            let webKitLists = WebKitContentRules.build(from: useNetwork ? candidate.rules : DesktopNetworkRules.compile(
-                domains: lines.isEmpty ? candidate.domains : CustomBlocklist.merged([base] + sources.map(\.plainDomains)), lines: lines))
+            // limit of 30,000 isn't WebKit's, so they get the whole selection.
+            let webKitRules = useNetwork ? candidate.rules : DesktopNetworkRules.compile(
+                domains: lines.isEmpty ? candidate.domains : CustomBlocklist.merged([base] + sources.map(\.plainDomains)), lines: lines)
             var active = candidate
             var notice: String?
             let count = candidate.rules.count
@@ -259,7 +404,7 @@ final class BlockLists {
             }
             let limitNotice = notice
             let personalRules = BlockListCount(user, networkRules: useNetwork).applied
-            let total = BlockListCount.total(builtIn: selected.map { Self.bundled[$0] ?? [] }, builtInHiding: adRegions,
+            let total = BlockListCount.total(builtIn: selected.map { Self.bundled[$0] ?? [] }, builtInHiding: adRegions + builtInPageRules,
                                              lists: sources, networkRules: useNetwork)
             let listsInUse = selected.filter { !(Self.bundled[$0] ?? []).isEmpty }.count
                 + lists.filter { BlockListCount($0, networkRules: useNetwork).applied > 0 }.count + (personalRules > 0 ? 1 : 0)
@@ -270,6 +415,12 @@ final class BlockLists {
             // `:style()` only from uBlock Origin's lists and My filters).
             var scriptlets = ScriptletTable()
             var procedural = ProceduralTable()
+            for list in youTubeLists where !selected.isEmpty {
+                let trusted = Scriptlets.isTrusted(source: list.url)
+                scriptlets.add(lines: StandardYouTubeRules.rules(list), trusted: trusted)
+                procedural.add(lines: StandardYouTubeRules.rules(list), trusted: trusted)
+            }
+            let builtInPageCounts = (scriptlets.count, procedural.count)
             for list in lists {
                 let trusted = Scriptlets.isTrusted(source: list.url)
                 scriptlets.add(lines: list.hidingRules, trusted: trusted)
@@ -278,15 +429,17 @@ final class BlockLists {
             scriptlets.add(lines: user.hidingRules, trusted: true)
             procedural.add(lines: user.hidingRules, trusted: true)
             let scriptletTable = scriptlets.json(paused: pauses)
-            let pageRuleCounts = (scriptlets.count, procedural.count)
+            let pageRuleCounts = (scriptlets.count - builtInPageCounts.0, procedural.count - builtInPageCounts.1)
             DispatchQueue.main.async { [self] in
                 guard publishedKey == key else { return }
                 inUse = usage
                 self.hiding = hiding
                 self.procedural = procedural
+                self.scriptlets = scriptlets
+                popups = popupFilters
                 styles.removeAllObjects()
                 FilterPageScripts.install(table: scriptletTable)
-                WebKitContentBlocking.shared.set(webKitLists.lists, rules: webKitLists.rules)
+                WebKitContentBlocking.shared.set(networkRules: webKitRules)
                 hidingChanged?()
             }
             let rules = active.rules
@@ -300,6 +453,20 @@ final class BlockLists {
                     let revision = try ChromiumFilterLists.publish(rules, siteExceptions: exceptions)
                     DispatchQueue.main.async { [self] in
                         guard publishedKey == key else { return }
+                        deferredConfirm = nil
+                        if hasRules {
+                            let woke = ChromiumFilterLists.wakeForRevision(revision)
+                            if !woke && hadSyncedOnce && CraEngineRuntime.liveBrowserCount() == 0 {
+                                networkFailure = limitNotice
+                                deferredConfirm = { [weak self] in
+                                    guard let self, self.publishedKey == key else { return }
+                                    self.confirm(revision, key: key, hasNetworkRules: hasRules, filters: candidate, fallback: domains, notice: limitNotice)
+                                }
+                                return
+                            }
+                        } else {
+                            ChromiumFilterLists.clearSyncedRevisions()
+                        }
                         confirm(revision, key: key, hasNetworkRules: hasRules, filters: candidate, fallback: domains, notice: limitNotice)
                     }
                 } catch {
@@ -313,7 +480,9 @@ final class BlockLists {
             }
             CraLog.note("block lists: \(domains.count) domains, \(lists.count) added \(lists.count == 1 ? "list" : "lists")"
                 + (usage.map { ", \($0.rules) rules in use from \($0.lists)" } ?? "")
-                + ", \(pageRuleCounts.0) scriptlets, \(pageRuleCounts.1) procedural")
+                + ", \(pageRuleCounts.0) scriptlets, \(pageRuleCounts.1) procedural"
+                + (builtInPageRules.isEmpty ? "" : "; YouTube: \(builtInPageCounts.0) scriptlets, \(builtInPageCounts.1) procedural")
+                + (standardPopupLines.isEmpty ? "" : "; pop-ups: \(standardPopupLines.count) rules"))
         }
     }
 
@@ -321,8 +490,8 @@ final class BlockLists {
     /// Chromium has swapped rules atomically. A superseded acknowledgement cannot change the engine.
     private func confirm(_ revision: String, key: [String], hasNetworkRules: Bool, filters: AcceptedFilters, fallback: [String], notice: String?) {
         networkFailure = notice
-        if !hasNetworkRules && CraCEFRuntime.responds(to: NSSelectorFromString("synchronizeBundledNetworkFilter")) {
-            CraCEFRuntime.synchronizeBundledNetworkFilter()
+        if !hasNetworkRules && CraEngineRuntime.responds(to: NSSelectorFromString("synchronizeBundledNetworkFilter")) {
+            CraEngineRuntime.synchronizeBundledNetworkFilter()
             queue.async {
                 guard ChromiumFilterLists.isCurrent(revision) else { return }
                 Self.chromiumOwnsDomains = false
@@ -337,6 +506,8 @@ final class BlockLists {
                 guard let self, publishedKey == key else { return }
                 let folder = ChromiumFilterLists.directory
                 if (try? String(contentsOf: folder.appendingPathComponent("applied"), encoding: .utf8)) == revision {
+                    hadSyncedOnce = true
+                    ChromiumFilterLists.noteDefaultProfileSynced(revision)
                     queue.async {
                         guard ChromiumFilterLists.isCurrent(revision) else { return }
                         if notice == nil { Self.keep(filters) }
@@ -374,6 +545,7 @@ final class BlockLists {
 
     /// Cra's own lists in resources/blocklist, which the Privacy pane switches one by one.
     nonisolated static let builtInSources = ["adaway", "anudeep"]
+
     nonisolated(unsafe) private static var builtInCounts: [String: BlockListCount]? // only accessed on queue
 
     /// A built-in list's domains. Only called on the publication queue.
@@ -385,7 +557,7 @@ final class BlockLists {
     /// Only called on the publication queue.
     nonisolated private static func setNativeDomains(_ domains: [String]) {
         guard domains != lastDomains else { return }
-        CraCEFRuntime.setBlockedDomains(domains)
+        CraEngineRuntime.setBlockedDomains(domains)
         lastDomains = domains
     }
 

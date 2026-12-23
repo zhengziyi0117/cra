@@ -17,6 +17,22 @@ struct DownloadListTests {
         return l
     }
 
+    /// A download Chrome drops from its own list (an extension's chrome.downloads.erase, as Free Download Manager's
+    /// does to each download it takes over) leaves both of Cra's lists, as it leaves chrome://downloads; it had stayed
+    /// as "Cancelled" for the session. Another download's row and the finished files stay.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1382"))
+    func downloadChromeRemovedLeavesBothLists() {
+        var taken = live(3, "taken-over.zip", at: 40)
+        taken.cancelled = true
+        let done = entry("photo.jpg", at: 20), running = live(4, "big.dmg", at: 30)
+        let before = [running, taken]
+        #expect(DownloadList.tray(entries: [done], live: before, limit: 5) { _ in true }.map(\.name) == ["photo.jpg", "big.dmg", "taken-over.zip"])
+        let after = DownloadList.removedByChrome(3, from: before)
+        #expect(DownloadList.tray(entries: [done], live: after, limit: 5) { _ in true }.map(\.name) == ["photo.jpg", "big.dmg"])
+        #expect(DownloadList.library(entries: [done], live: after, query: "") { _ in true }.map(\.name) == ["big.dmg", "photo.jpg"])
+        #expect(DownloadList.removedByChrome(9, from: before) == before)
+    }
+
     /// A download still running shows on Library ▸ Downloads, not only in the tray, with the ones
     /// that failed this session; newest first, next to the finished files still on disk.
     @Test(.bug("https://github.com/VictorKildahl/cra/issues/245"))
@@ -72,20 +88,12 @@ struct DownloadListTests {
     /// read as Cancelled while Finder showed it downloading (#895). The engine reports a real cancel itself.
     @Test(.bug("https://github.com/VictorKildahl/cra/issues/895"))
     func quietDownloadWithoutItsFileIsNotCancelledOnTheEngine() {
-        #expect(DownloadList.quietEnding(total: 257_100_000, partialBesideIt: false, size: nil, chromiumEngine: true) == nil)
-        #expect(DownloadList.quietEnding(total: -1, partialBesideIt: false, size: nil, chromiumEngine: true) == nil)
+        #expect(DownloadList.quietEnding(total: 257_100_000, partialBesideIt: false, size: nil) == nil)
+        #expect(DownloadList.quietEnding(total: -1, partialBesideIt: false, size: nil) == nil)
         // The file there at its full size, nothing partial beside it: it finished while Chromium was quiet.
-        #expect(DownloadList.quietEnding(total: 257_100_000, partialBesideIt: false, size: 257_100_000, chromiumEngine: true) == .complete)
-        #expect(DownloadList.quietEnding(total: 257_100_000, partialBesideIt: true, size: 257_100_000, chromiumEngine: true) == nil)
-        #expect(DownloadList.quietEnding(total: 257_100_000, partialBesideIt: false, size: 1_000, chromiumEngine: true) == nil)
-    }
-
-    /// CEF cancels a download without a word when its tab closes, and writes straight to the file: on CEF
-    /// the file gone still means it ended.
-    @Test func quietDownloadWithoutItsFileIsCancelledOnCEF() {
-        #expect(DownloadList.quietEnding(total: 257_100_000, partialBesideIt: false, size: nil, chromiumEngine: false) == .cancelled)
-        #expect(DownloadList.quietEnding(total: 257_100_000, partialBesideIt: false, size: 257_100_000, chromiumEngine: false) == .complete)
-        #expect(DownloadList.quietEnding(total: 257_100_000, partialBesideIt: false, size: 1_000, chromiumEngine: false) == nil)
+        #expect(DownloadList.quietEnding(total: 257_100_000, partialBesideIt: false, size: 257_100_000) == .complete)
+        #expect(DownloadList.quietEnding(total: 257_100_000, partialBesideIt: true, size: 257_100_000) == nil)
+        #expect(DownloadList.quietEnding(total: 257_100_000, partialBesideIt: false, size: 1_000) == nil)
     }
 
     /// A file deleted and then downloaded again under the same name is one row, the new one, in Library ▸

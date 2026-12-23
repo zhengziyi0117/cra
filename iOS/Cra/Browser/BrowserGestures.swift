@@ -50,7 +50,9 @@ extension BrowserViewController: UIGestureRecognizerDelegate {
         case Name.bar:
             // Sideways for the tab beside, upwards for the new tab drawer (from the bar's left
             // end, the previous tab: `MobileSwipe.barDrag`).
-            return !isSearching && switcher == nil && shownPage != nil && (abs(velocity.x) > abs(velocity.y) || velocity.y < 0)
+            // The rail (#1682) is for its buttons only: its drags would grow what has no bar to grow from.
+            return !isSearching && switcher == nil && shownPage != nil && sideRail == nil
+                && (abs(velocity.x) > abs(velocity.y) || velocity.y < 0)
         case Name.page:
             guard !isSearching, switcher == nil, menuHost == nil, let page = shownPage else { return false }
             let mode = settings.value.options(for: page.webView.url?.host).swipeToNavigate
@@ -592,8 +594,10 @@ extension BrowserViewController: UIGestureRecognizerDelegate {
             let startedAt = barSwipeStart ?? CGPoint(x: at.x - moved.x, y: at.y - moved.y)
             barSwipeStart = nil
             barSwipeStartedAt = startedAt
-            let zone = MobileBottomBar.previousTabZone(in: bar.bounds.size, safeBottom: bar.bounds.height - MobileBottomBar.height)
-            let pullZone = MobileBottomBar.searchPullZone(in: bar.bounds.size, safeBottom: bar.bounds.height - MobileBottomBar.height)
+            let zone = MobileBottomBar.previousTabZone(in: bar.bounds.size, safeBottom: bar.bounds.height - MobileBottomBar.height,
+                                                       sides: bar.sides)
+            let pullZone = MobileBottomBar.searchPullZone(in: bar.bounds.size, safeBottom: bar.bounds.height - MobileBottomBar.height,
+                                                          sides: bar.sides)
             let previous = store.previousTab
             let drag = MobileSwipe.barDrag(velocity: pan.velocity(in: view), startsInPreviousTabZone: zone.contains(startedAt),
                                            hasPreviousTab: previous != nil, startsInSearchPullZone: pullZone.contains(startedAt))
@@ -659,7 +663,7 @@ extension BrowserViewController: UIGestureRecognizerDelegate {
         switch pan.state {
         case .began:
             sheetDragTrace = (0, 0)
-            let start = max(0, bar.frame.minY - sheet.frame.minY)
+            let start = max(0, barEdgeY - sheet.frame.minY)
             sheetDragStartPull = start
             // The field stays open, full size, while the drawer is dragged down; it only shrinks
             // into the pill once the finger lets go and the close starts.
@@ -764,7 +768,7 @@ extension BrowserViewController: UIGestureRecognizerDelegate {
     @objc func menuHeld(_ hold: UILongPressGestureRecognizer) {
         guard hold.state == .began, let address = shareableAddress, let url = URL(string: address) else { return }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        let share = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        let share = UIActivityViewController(activityItems: pageShareItems(url), applicationActivities: nil)
         share.popoverPresentationController?.sourceView = bar.menuButton
         present(share, animated: true)
     }

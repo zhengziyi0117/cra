@@ -49,6 +49,7 @@ Launch arguments put the app in a state for a screenshot or a test:
 | `-CraOpenURL <address>` | Starts with that page in a tab |
 | `-CraType <text>` | Starts with that typed in the search field |
 | `-CraSearch NO` | Launches without the search sheet |
+| `-CraOpenTo spaces` or `search` | App Settings ▸ Open To for this launch: `spaces` opens on the Mac's Spaces when they are on the phone |
 | `-CraShortcut <type>` | Starts as the home-screen quick action of that type would (`change-icon`, `voice-search`, `search`) |
 | `-CraFakeModel YES` | Canned answers in place of the on-device model |
 | `-CraSummarize YES` | Summarizes the first page once it has loaded |
@@ -61,11 +62,12 @@ Launch arguments put the app in a state for a screenshot or a test:
 | `-CraShowVoice YES` | Holds the voice overlay up, for a screenshot |
 | `-CraOnboarding YES` | Shows onboarding on a test's data folder |
 | `-CraCountHaptics YES` | Counts each haptic tick in its control's accessibility value and a hidden `haptic-count` element, for UI tests; pull to refresh has no control, so it only adds to the total |
-| `-CraTraceNewTabDrawer YES` | Keeps the new tab drawer's rise, field morph, material and side-button state in hidden `new-tab-drawer-trace` and `new-tab-drawer-drag-trace` elements, for UI tests |
+| `-CraTraceNewTabDrawer YES` | Keeps the new tab drawer's rise, field morph, material, side-button state and plus visibility in hidden `new-tab-drawer-trace` and `new-tab-drawer-drag-trace` elements, for UI tests |
+| `-CraTracePrivateDisk YES` | Lists, in a hidden `private-disk-trace` element, every file written since launch that names an open incognito tab's id or site, and whether its icon and picture are in memory, for UI tests |
 
 Writing a UI test (`iOS/CraUITests`): pages are `data:` addresses passed with `-CraOpenURL`, so
 no test needs the network. The exceptions are the tests that need a real http(s) page (`PopupTests`' form POSTs, `PlainHTTPTests`, `CertificateTests`, `ExternalLinkTests`, `TabSwitcherIconTests`):
-`scripts/ios.sh test` starts `iOS/Tests/popup_server.py` on a free loopback port for the run. XCUITest drops quotes from launch arguments, so a test page has none
+`scripts/ios.sh test` starts `iOS/Tests/popup_server.py` on two free plain-HTTP loopback ports for the run (`RecentTabsTests` uses both), plus an untrusted HTTPS port for `CertificateTests`. XCUITest drops quotes from launch arguments, so a test page has none
 (`<button onclick=alert(1234)>`, not `alert('hi')`), and typed addresses have no spaces
 (attributes separated by slashes). Web content changed by script does not reach the test's view
 of the page: assert on native UI instead (a menu label, a tab card's title).
@@ -123,6 +125,22 @@ picker open at full height, the bottom bar's tab and menu buttons keep within 54
 Next button and the Spaces buttons are no wider than 540 pt (SheetHost's cap), and the tab switcher stays a carousel
 laid out as on the widest iPhone (440 pt) in the middle of the screen. The closed Duo keeps its status icons following
 the page, and neither screen has a status band. iPads and iPhones keep their layouts.
+
+On the closed screen held upright and on the open screen, Cra's controls stand in a rail beside the status column
+(#1682, `MobileSideRail`; on branch `issue-1682-duo-rail` for Victor to try): the rail is as wide as the column's safe
+area (84 pt closed, 69 pt open), the tabs button, the plus (on its end) and the menu stand one above the other at its
+bottom, and the page is laid out on the rest of the screen, its whole height, with no bar under it and none to collapse.
+The new tab drawer and the page menu come in as sheets of their own rather than growing out of a bar. The closed Duo on
+its side keeps the bottom bar (#1230). The column's clock and signal stand on the rail, so they take the rail's ink
+(`MobileSideRail.lightStatusText`): dark on the light rail beside a light page even under a black header such as
+GitHub's. On a simulator without the Duo runtime, `-CraFakeSideColumn 84` adds the column as a right safe area
+(`left:84` for the left), which `SideRailTests` uses; its clock test needs the Duo itself.
+
+App Settings ▸ Duo Layout (#1734, `MobileDuoLayout`, shown only where `MobileSideRail.column` finds the Duo's column)
+picks between that Side Column (the default) and Bottom Bar: no rail, the page the full width with the bar along the
+bottom as on other iPhones, the column over the page's side. Either way a page gets no side scroll room from the
+column (`MobileSideInsets.pageScroll`), so it can't slide over by its width. Bar When Closed (#1916) takes the rail on the
+open screen and the bar on the closed one, where the column would cut the page short.
 
 On the closed screen, the search field and the tab switcher’s cards stay left of the status column; the rule applies only to a portrait-shaped window with a side inset, so iPhones keep their layout.
 
@@ -219,7 +237,7 @@ Expected failures on the **open and half-open** Duo:
 
 These lists record the research expectations, not exemptions in the harness. Other failures
 need hierarchy or `simctl` screenshot evidence to distinguish a harness miss from a Cra bug.
-Locked test bodies and `Tests/promises.lock` stay unchanged.
+Locked test bodies and `Tests/promises/` stay unchanged.
 
 ## App Store
 
@@ -229,6 +247,8 @@ one of those builds. Once a version is released, Apple takes no more builds with
 the next submission starts by raising `MARKETING_VERSION` in `iOS/Cra.xcodeproj` (all eight
 build settings, the app and its extensions alike) before archiving. App Store versions keep the
 listing, screenshots and age rating of the last one; only the release notes are new.
+Within half an hour of a version going live, the Cra bot posts it in the Discord server's
+#announcements with its release notes (docs/release.md, "Discord"), so write them for people.
 
 ## Share extension
 

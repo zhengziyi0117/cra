@@ -3,6 +3,26 @@ import Foundation
 import Testing
 
 struct AutoPictureInPictureMomentTests {
+    @MainActor
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1044"))
+    func anAgentAttachedToACallRespectsItsVisibilityWhileAway() {
+        let focus = MCPPageFocus()
+        #expect(!focus.emulated)
+        focus.attached = true
+        #expect(focus.emulated)
+        focus.callLeftForPictureInPicture = true
+        #expect(!focus.emulated)
+        focus.attached = false
+        focus.attached = true
+        #expect(!focus.emulated, "attaching while the call is away keeps its real visibility")
+        focus.callLeftForPictureInPicture = false
+        #expect(focus.emulated, "returning to the call restores the agent's focus")
+        focus.callLeftForPictureInPicture = true
+        focus.attached = false
+        focus.callLeftForPictureInPicture = false
+        #expect(!focus.emulated, "disconnecting while away cannot leave a tab with synthetic focus")
+    }
+
     /// Arc opens the automatic Picture in Picture on a tab switch, not on a space switch (#703).
     @Test(.bug("https://github.com/VictorKildahl/cra/issues/703"))
     func aTabSwitchOpensItAndASpaceSwitchDoesNot() {
@@ -40,5 +60,32 @@ struct AutoPictureInPictureMomentTests {
         on.autoPictureInPictureOnSpaceSwitch = true
         #expect(AutoPictureInPictureMoment.opensOnLeaving(from: youtube, to: other,
                                                            alsoOnSpaceSwitch: on.autoPictureInPictureOnSpaceSwitch), "another space, with the switch on")
+    }
+
+    /// #1044 (0.1.64): Meet in Work, a switch to Personal opened no window when a video of Personal was in Picture in
+    /// Picture: Chrome opens a call's window only when none is up, and Cra asked before the video had gone home. The
+    /// call waits for that window to close; a video tab left, or a call with nothing coming home, goes at once.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1044"))
+    func aCallWaitsForAVideoComingHomeToCloseItsWindow() {
+        #expect(AutoPictureInPictureMoment.callWaitsForWindow(isCall: true, videoComesHome: true))
+        #expect(!AutoPictureInPictureMoment.callWaitsForWindow(isCall: true, videoComesHome: false), "no window up: asked at once")
+        #expect(!AutoPictureInPictureMoment.callWaitsForWindow(isCall: false, videoComesHome: true),
+                "a video left: its own request, which replaces the window")
+    }
+
+    /// A tab that still says it's in Picture in Picture with no window up has lost its window once the window had
+    /// time to come, and leaving it asks for the window again (#2210: Hotstar's next episode closed it unheard).
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/2210"))
+    func aPageInPictureInPictureWithNoWindowUpHasLostIt() {
+        let entered = Date(timeIntervalSinceReferenceDate: 1000)
+        let later = entered.addingTimeInterval(AutoPictureInPictureMoment.windowGrace)
+        #expect(AutoPictureInPictureMoment.lostWindow(inPictureInPictureSince: entered, now: later, windowUp: false))
+        #expect(!AutoPictureInPictureMoment.lostWindow(inPictureInPictureSince: entered, now: later, windowUp: true),
+                "its window is up")
+        #expect(!AutoPictureInPictureMoment.lostWindow(inPictureInPictureSince: entered, now: entered.addingTimeInterval(0.5),
+                                                       windowUp: false),
+                "just entered: the window is still on its way")
+        #expect(!AutoPictureInPictureMoment.lostWindow(inPictureInPictureSince: nil, now: later, windowUp: false),
+                "not in Picture in Picture")
     }
 }

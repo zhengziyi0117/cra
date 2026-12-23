@@ -1,5 +1,5 @@
 import AppKit
-import CraCEF
+import CraEngine
 
 /// An extension's side panel (Chrome's chrome.sidePanel) as a card on the right of the window's
 /// panes: a header with the extension's icon, name and a close button, and the panel page under
@@ -382,6 +382,13 @@ final class ExtensionSidePanelController: NSObject, @preconcurrency CraBrowserDe
         }
         guard let slot = slot(of: b) else { return }
         pages[slot]?.target = (info?["targetInfo"] as? [String: Any])?["targetId"] as? String
+    }
+
+    /// Focuses the panel's page as a click in it does (scripts/scenario.sh, sidePanel=focus).
+    func debugFocus() {
+        guard let browser else { CraLog.note("side panel focus: no panel"); return }
+        browser.setFocused(true)
+        CraLog.note("side panel focus: focused")
     }
 
     /// cra://debug?sidePanelJS=: the expression's value in the panel page on screen, to cra.log.

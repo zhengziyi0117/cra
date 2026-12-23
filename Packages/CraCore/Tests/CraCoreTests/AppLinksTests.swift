@@ -1,7 +1,36 @@
 import CraCore
+import Foundation
 import Testing
 
 struct AppLinksTests {
+    @Test(arguments: [("ms-powerpoint", "pptx"), ("ms-word", "docx"), ("ms-excel", "xlsx")])
+    func sharePointOpenInApp(scheme: String, ext: String) {
+        let document = "https://tenant.sharepoint.com/sites/team/Shared%20Documents/A%20%26%20B/Q%2520.\(ext)?OR=a&CID=b%2Fc&CT=3"
+        let escaped = "\(scheme):ofe%7Cu%7C\(document)"
+        #expect(SerializedURL.parse("\(scheme):ofe|u|\(document)")?.absoluteString == escaped)
+        #expect(SerializedURL.parse(escaped)?.absoluteString == escaped)
+    }
+
+    @Test(arguments: [
+        ("mailto:a@example.com?subject=[Bug]%20Login&body=A%26B", "mailto:a@example.com?subject=%5BBug%5D%20Login&body=A%26B"),
+        ("vscode://file/My%20Project/[slug]/page.ts:9", "vscode://file/My%20Project/%5Bslug%5D/page.ts:9"),
+        ("obsidian://open?vault=A%20B&file=[Draft]%2FNote", "obsidian://open?vault=A%20B&file=%5BDraft%5D%2FNote"),
+        ("example:one|two:three", "example:one%7Ctwo:three"),
+        ("example://open/a%20b#tab|a%2Fb", "example://open/a%20b#tab%7Ca%2Fb"),
+    ])
+    func appLinksKeepEscapes(address: String, expected: String) {
+        #expect(SerializedURL.parse(address)?.absoluteString == expected)
+        #expect(SerializedURL.parse(expected)?.absoluteString == expected)
+    }
+
+    @Test(arguments: [
+        "ms-word://server:xyz/file", "example://bad host/path", "example://bücher.example/a%20b",
+        "example://[::1]:8000/path?a=%2F&b=+%2B&c=%252F", "spotify:track:abc123",
+    ])
+    func appLinksKeepFoundationValidationAndHost(address: String) {
+        #expect(SerializedURL.parse(address)?.absoluteString == URL(string: address)?.absoluteString)
+    }
+
     @Test(arguments: [
         // Spotify's "Open in Desktop app" (GitHub #207) and other apps' links.
         ("spotify:album:06CjF89lLSSiVWXujVVtQs", AppLinks.Kind.asksFirst),
@@ -59,6 +88,26 @@ struct AppLinksTests {
         #expect(!AppLinks.closesRequester(currentURL: "https://example.com/contact", canGoBack: false))
         #expect(!AppLinks.closesRequester(currentURL: "about:blank", canGoBack: true), "back to a page it showed")
         #expect(AppLinks.closesRequester(currentURL: "about:blank#x", canGoBack: false), "still the blank page")
+    }
+
+    /// Apple Music's "Open in Music" on music.apple.com, which Cra opens in WebKit: a button (no link) whose click
+    /// sends a hidden frame to music://, as Apple's script does in Safari. It asked nothing and opened nothing, since
+    /// only a link click or the main frame's own redirect could ask (#1228). A frame's navigation without a click
+    /// still gets nothing, and a click doesn't spend the page's one redirect.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1228")) func aClickThatSendsAFrameToAnAppAsks() {
+        var redirects = AppLinks.RedirectGuard()
+        #expect(AppLinks.webKitMayAsk(linkClick: false, userInitiated: true, mainFrame: false, redirects: &redirects),
+                "Open in Music: the click sends a hidden frame to music://")
+        #expect(AppLinks.webKitMayAsk(linkClick: false, userInitiated: true, mainFrame: false, redirects: &redirects),
+                "and asks again on the next click")
+        #expect(!AppLinks.webKitMayAsk(linkClick: false, userInitiated: false, mainFrame: false, redirects: &redirects),
+                "a frame sent to an app with no click gets nothing")
+        #expect(AppLinks.webKitMayAsk(linkClick: true, userInitiated: false, mainFrame: true, redirects: &redirects), "a link click")
+        #expect(AppLinks.webKitMayAsk(linkClick: false, userInitiated: true, mainFrame: true, redirects: &redirects),
+                "a button that sends the page itself to the app")
+        #expect(AppLinks.webKitMayAsk(linkClick: false, userInitiated: false, mainFrame: true, redirects: &redirects),
+                "the page's own redirect still has its one question")
+        #expect(!AppLinks.webKitMayAsk(linkClick: false, userInitiated: false, mainFrame: true, redirects: &redirects), "and only one")
     }
 
     @Test(.bug("https://github.com/VictorKildahl/cra/issues/560")) func aPagesOwnRedirectAsksOncePerPageLoad() {
@@ -150,11 +199,69 @@ struct AppLinksHandedBackTests {
         #expect(!AppLinks.closesRequester(currentURL: "https://example.com/contact", canGoBack: false))
     }
 
+    /// A new tab opened on https://todoist.com/ that an extension (Requestly) sent on to todoist: before it showed
+    /// anything stayed behind empty once Todoist opened: its address was the web one, so it counted as a page. It
+    /// never showed one, and closes as Chrome closes it (IsInitialNavigation). A tab that showed a page stays.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1221"))
+    func aNewTabWhoseFirstLoadWentToAnAppCloses() {
+        let todoist = "https://todoist.com/"
+        #expect(AppLinks.closesRequester(currentURL: todoist, canGoBack: false, committedLoad: false, navigationStarts: 1),
+                "its first navigation, sent to the app before it committed")
+        #expect(!AppLinks.closesRequester(currentURL: todoist, canGoBack: false, committedLoad: true, navigationStarts: 1),
+                "it showed the page (or an error page), then a link on it went to the app")
+        #expect(!AppLinks.closesRequester(currentURL: todoist, canGoBack: false, committedLoad: false, navigationStarts: 2),
+                "a later navigation of a tab that showed a page, sent to the app")
+        #expect(!AppLinks.closesRequester(currentURL: todoist, canGoBack: true, committedLoad: false, navigationStarts: 1),
+                "back to a page it showed")
+        #expect(!AppLinks.closesRequester(currentURL: todoist, canGoBack: false, committedLoad: false, navigationStarts: 0),
+                "an engine that counts no navigations keeps the address rule")
+        // What closed before still closes, whatever the counts.
+        #expect(AppLinks.closesRequester(currentURL: "about:blank", canGoBack: false, committedLoad: true, navigationStarts: 3))
+        #expect(AppLinks.closesRequester(currentURL: "mailto:a@example.com", canGoBack: false, committedLoad: false, navigationStarts: 0))
+        #expect(!AppLinks.closesRequester(currentURL: "about:blank", canGoBack: true, committedLoad: false, navigationStarts: 1))
+    }
+
+    /// Slack's "Open <workspace>" link opens https://<team>.slack.com/ssb/redirect in a new tab, which the server sends on
+    /// to slack:// before it shows anything. On a Mac without the Slack app nothing opens it, and Cra closed the tab
+    /// anyway, so the click did nothing at all. Chrome closes that tab only once an app launches
+    /// (external_protocol_dialog.cc: no app, "don't bother", the tab stays). A tab that never showed a page keeps
+    /// closing on the address rule, app or not: it has nothing to show.
+    @Test func aNewTabWhoseFirstLoadWentToNoAppStays() {
+        let slack = "https://civo-community.slack.com/ssb/redirect"
+        #expect(!AppLinks.closesRequester(currentURL: slack, canGoBack: false, committedLoad: false, navigationStarts: 1,
+                                          appOpens: false),
+                "nothing opened the address, so the tab is all the person has")
+        #expect(AppLinks.closesRequester(currentURL: slack, canGoBack: false, committedLoad: false, navigationStarts: 1,
+                                         appOpens: true),
+                "Slack's app opened it: the tab only took it there (#1221)")
+        #expect(AppLinks.closesRequester(currentURL: "about:blank", canGoBack: false, committedLoad: false, navigationStarts: 1,
+                                         appOpens: false),
+                "a blank window.open() window shows nothing either way (#684)")
+        #expect(AppLinks.closesRequester(currentURL: "mailto:a@example.com", canGoBack: false, committedLoad: false,
+                                         navigationStarts: 0, appOpens: false),
+                "a window opened on the app's own address shows nothing either way (#821)")
+        #expect(!AppLinks.closesRequester(currentURL: slack, canGoBack: false, committedLoad: true, navigationStarts: 1,
+                                          appOpens: true),
+                "it showed a page, then a link on it went to the app")
+    }
+
     /// Typed in the command bar, such an address has no other app to open it: searched, as Chrome does (#604).
     @Test(.bug("https://github.com/VictorKildahl/cra/issues/821"))
     func aTypedAddressWhoseAppIsCraIsSearched() {
         #expect(AppLinks.typed("mailto:someone@example.com", hasApp: true, appIsCra: true) == .search)
         #expect(AppLinks.typed("mailto:someone@example.com", hasApp: true, appIsCra: false) == .openApp)
         #expect(AppLinks.typed("https://example.com", hasApp: true, appIsCra: true) == .load)
+    }
+
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1659"))
+    func agentBlockedSchemeSanitizesExternalLinks() {
+        #expect(AppLinks.agentBlockedScheme(for: "mailto:secret@example.com?subject=pw") == "mailto:")
+        #expect(AppLinks.agentBlockedScheme(for: "SPOTIFY:track:1?token=abc") == "spotify:")
+        #expect(AppLinks.agentBlockedScheme(for: "macappstore://apps.apple.com/app/id1?token=xyz") == "macappstore:")
+        #expect(AppLinks.agentBlockedScheme(for: "cra://action/closeTab") == "cra:")
+        #expect(AppLinks.agentBlockedScheme(for: "afp://server/share") == "afp:")
+        #expect(AppLinks.agentBlockedScheme(for: "https://example.com/path?a=1") == nil)
+        #expect(AppLinks.agentBlockedScheme(for: "about:blank") == nil)
+        #expect(AppLinks.agentBlockedScheme(for: "/relative/path") == nil)
     }
 }

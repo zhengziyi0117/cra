@@ -12,8 +12,9 @@ public enum NowPlayingStyle: String, Codable, Sendable, CaseIterable {
 
 /// What a page's media session (`navigator.mediaSession.metadata`) and its playing media element say, as
 /// PageScript's isolated world reads them (`NowPlayingMedia.script`). Everything is optional: a page without a
-/// media session has only its element's clock, and audio a page made with `new Audio()` and never added has
-/// no element to read.
+/// media session has only its element's clock. Audio a page made with `new Audio()` and never added is read in
+/// Safari's engine, whose page world keeps the elements it was told to play (`window.__cra.outside()`); in
+/// Chromium it has no element to read.
 public struct NowPlayingMedia: Equatable, Sendable {
     public struct Artwork: Equatable, Sendable {
         public var src: String
@@ -52,16 +53,35 @@ public struct NowPlayingMedia: Equatable, Sendable {
         self.paused = paused
     }
 
+    /// Which of a page's media elements the player reads, as a JS function: it takes candidates
+    /// (`{paused, ended, muted, volume, currentTime}`) and answers the index of the one that plays and can be
+    /// heard, else the one that played, hasn't ended and can be heard (paused from the card), else the one that plays, else the
+    /// one that played, else the first; -1 for none. Spotify in Safari's engine plays a muted 7 s clip on a loop in
+    /// the page and the track from an element it never adds: the clip played first, so the player showed its clock
+    /// going 0 to 7 s over and over, and showed it again once the track was paused.
+    public static let choose = """
+    (list => {
+      const playing = x => !x.paused && !x.ended, heard = x => !x.muted && x.volume > 0;
+      let i = list.findIndex(x => playing(x) && heard(x));
+      if (i < 0) i = list.findIndex(x => x.currentTime > 0 && !x.ended && heard(x));
+      if (i < 0) i = list.findIndex(playing);
+      if (i < 0) i = list.findIndex(x => x.currentTime > 0);
+      return list.length ? Math.max(0, i) : -1;
+    })
+    """
+
     /// Run in the page's isolated world: the media session's metadata (DOM objects are shared between worlds)
-    /// and the element that plays, else the one that played, else the first. A page whose media session names no
+    /// and the element `choose` picks among the document's and, in Safari's engine, those playing outside it
+    /// (`window.__cra.outside()`, PageScript: their clocks, a length of -1 for a live one). A page whose media session names no
     /// artwork (Bandcamp sets none) offers its og:image, an album's cover there. A YouTube live stream, whose
     /// element says a finite length, is reported live while YouTube's player shows its Live badge. A JSON string, or "" when there is
     /// neither metadata nor an element. `duration` is -1 for a live stream (Infinity has no JSON).
     public static let script = """
     (() => {
       const md = navigator.mediaSession ? navigator.mediaSession.metadata : null;
-      const media = [...document.querySelectorAll('video,audio')];
-      const m = media.find(x => !x.paused && !x.ended) ?? media.find(x => x.currentTime > 0) ?? media[0];
+      const outside = window.__cra && window.__cra.outside ? window.__cra.outside() : [];
+      const media = [...document.querySelectorAll('video,audio')].concat(outside);
+      const m = media[\(choose)(media)];
       if (!md && !m) return '';
       let art = md && md.artwork ? [...md.artwork].map(a => ({ src: String(a.src || ''), sizes: String(a.sizes || '') })) : [];
       const og = document.querySelector('meta[property="og:image"]');
@@ -140,6 +160,13 @@ public struct NowPlayingClock: Equatable, Sendable {
     }
 }
 
+/// A card's model as the island tells two of them apart (NowPlayingIsland.change). The app's model also holds the
+/// tab's icon and the artwork as images, which CraCore can't name, so it conforms to this instead of moving here.
+public protocol NowPlayingIslandModel: Equatable {
+    var media: NowPlayingMedia? { get set }
+    var clock: NowPlayingClock? { get set }
+}
+
 /// The island's decisions: what the open card's progress row and transport buttons show.
 public enum NowPlayingIsland {
     /// Skips when the page has no tracks to move between, as Yab's: 15 seconds.
@@ -189,7 +216,12 @@ public enum NowPlayingIsland {
     static let padding: Double = 12
     static let sideButton: Double = 28, sideMargin: Double = 10, sideGap: Double = 6
 
-    public static func openLayout(width w: Double) -> OpenLayout {
+    /// The progress row's room in the open card: the bar and the times under it, down to the buttons (#1666).
+    public static let progressRowHeight: Double = 34
+
+    /// `progressRow` false: the page gives no length (`progress` is `.hidden`), so the card leaves out the row's room
+    /// and the buttons come up under the artwork and the title instead of below an empty band (GitHub #1666).
+    public static func openLayout(width w: Double, progressRow: Bool = true) -> OpenLayout {
         let wide = w >= wideWidth, stacked = w < besideWidth
         func needs(_ button: Double, _ pitch: Double, back: Bool, volume: Bool) -> Double {
             2 * sideMargin + (back ? sideButton + sideGap : 0) + (volume ? sideButton + sideGap : 0) + 2 * pitch + button
@@ -200,10 +232,59 @@ public enum NowPlayingIsland {
         let left = sideMargin + (pick.2 ? sideButton + sideGap : 0)
         let right = w - sideMargin - (pick.3 ? sideButton + sideGap : 0)
         let cover: Double = wide ? 48 : 40
-        return OpenLayout(stacked: stacked, height: wide ? 144 : stacked ? 178 : 138, cover: cover,
+        let height: Double = (wide ? 144 : stacked ? 178 : 138) - (progressRow ? 0 : progressRowHeight)
+        return OpenLayout(stacked: stacked, height: height, cover: cover,
                           textLeading: stacked ? padding : padding + cover + (wide ? padding : 10),
                           pipUnderClose: !wide && !stacked, scrubberTop: wide ? 66 : 60,
                           button: pick.0, pitch: pick.1, showsBack: pick.2, showsVolume: pick.3, transportCentre: (left + right) / 2)
+    }
+
+    /// A call (#1054) swaps the transport for its microphone and camera, as Arc's call card swaps its music
+    /// buttons: open, the two stand half a pitch either side of where the transport's middle button was, at
+    /// its size; the volume button and Picture in Picture go, as on Arc's call card.
+    public static func callCentres(_ fit: OpenLayout) -> (microphone: Double, camera: Double) {
+        (fit.transportCentre - fit.pitch / 2, fit.transportCentre + fit.pitch / 2)
+    }
+
+    /// At rest the call's two buttons take the end button's place: the camera where the play button's 22 pt
+    /// square sits, 6 pt in from the right, and the microphone one 24 pt step left of it.
+    public static let restCallButton: Double = 22
+    public static let restCallStep: Double = 24
+    public static func restCallCentres(width w: Double) -> (microphone: Double, camera: Double) {
+        let camera = w - 6 - restCallButton / 2
+        return (camera - restCallStep, camera)
+    }
+
+    /// The parts of the island a click lands on (#1657).
+    public enum Part: String, CaseIterable, Sendable {
+        /// The open card's title, and the artist under it.
+        case title, artist
+        /// The resting island's one line: the title and the artist together.
+        case line
+        /// The artwork, a button, the progress bar or the volume slider: each has a click of its own.
+        case control
+        /// Anything else on the card: its fill, the times, the room between its parts.
+        case background
+    }
+
+    public enum Click: Equatable, Sendable {
+        /// The control under the pointer takes it.
+        case control
+        /// The card takes it and goes back to the playing tab, as the artwork does.
+        case backToTab
+        /// The card takes it and does nothing.
+        case nothing
+    }
+
+    /// What a click on a part of the island does (#1657). The words go back to the playing tab, the artist's as the
+    /// title's, and every click its controls don't take stays on the card. A click on the artist, a plain label, went
+    /// on past the island and selected the tab row behind it.
+    public static func click(on part: Part) -> Click {
+        switch part {
+        case .control: .control
+        case .title, .artist, .line: .backToTab
+        case .background: .nothing
+        }
     }
 
     /// Seeking needs a position and a finite length (a live stream has neither).
@@ -226,6 +307,38 @@ public enum NowPlayingIsland {
         guard d.isFinite else { return .live }
         let p = clock.position(at: now)
         return .times(elapsed: timeLabel(p), remaining: "-" + timeLabel(max(0, d - p)), fraction: clock.fraction(at: now) ?? 0)
+    }
+
+    /// What a card's next model changes on it.
+    public enum Change: Equatable, Sendable {
+        /// Nothing: the card stays as it is.
+        case none
+        /// Only the read: when it was made and where the media was then. The progress row moves on; the words, the
+        /// colours and the card's layout stay.
+        case clockOnly
+        /// Anything more: the card takes the whole model, sets its colours again and is laid out.
+        case all
+    }
+
+    /// The island reads every card that shows again every 2 s, a paused one too (BrowserManager.scheduleMediaPoll),
+    /// and each read is a new model because its read time is new. Taken whole, every read set the card's colours
+    /// again and laid out the main window, every 2 s while a card showed. A read that differs only in its time and
+    /// the position read at it is `.clockOnly`. A new length, rate or pause is `.all`: the length decides the skips
+    /// and the open card's height, and the others come seldom.
+    public static func change<Model: NowPlayingIslandModel>(from old: Model?, to new: Model) -> Change {
+        guard let old else { return .all }
+        if old == new { return .none }
+        return withoutRead(old) == withoutRead(new) ? .clockOnly : .all
+    }
+
+    /// The model with its read time and the position read at it set aside. Whether a position was read stays: the
+    /// skips and the progress row need one (`canSeek`, `NowPlaying.Entry.clock`).
+    private static func withoutRead<Model: NowPlayingIslandModel>(_ model: Model) -> Model {
+        var m = model
+        if m.media?.position != nil { m.media?.position = 0 }
+        m.clock?.position = 0
+        m.clock?.readAt = 0
+        return m
     }
 
     /// "0:07", "12:34", "1:02:03".

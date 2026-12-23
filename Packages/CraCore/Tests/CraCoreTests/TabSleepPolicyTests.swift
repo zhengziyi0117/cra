@@ -181,15 +181,22 @@ struct TabSleepPolicyTests {
     }
 
     /// Chromium's freezing reasons that keep a page from sleeping; the rest (a Web Lock, recently
-    /// visible, notification permission) don't.
+    /// visible) don't. Notification permission keeps it since #1310 (Victor, 7 Dec 2026).
     @Test(.bug("https://github.com/VictorKildahl/cra/issues/153")) func freezingReasonsThatKeepAPage() {
         #expect(TabSleepPolicy.refusal(freezingReasons: ["has an active WebRTC connection", "holding Web Lock"]) == "call")
         #expect(TabSleepPolicy.refusal(freezingReasons: ["connected to USB device"]) == "device")
         #expect(TabSleepPolicy.refusal(freezingReasons: ["connected to serial port"]) == "device")
         #expect(TabSleepPolicy.refusal(freezingReasons: ["being mirrored"]) == "capturing")
         #expect(TabSleepPolicy.refusal(freezingReasons: ["capturing display"]) == "capturing")
-        #expect(TabSleepPolicy.refusal(freezingReasons: ["holding Web Lock", "recently visible", "has notification permission"]) == "")
+        #expect(TabSleepPolicy.refusal(freezingReasons: ["holding Web Lock", "recently visible"]) == "")
         #expect(TabSleepPolicy.refusal(freezingReasons: []) == "")
+    }
+
+    /// GitHub #1310: a site allowed to show notifications (Slack, Gmail) stays awake, or it sends none once its tab
+    /// has slept; Chromium doesn't freeze such a page either. Victor's decision, 7 Dec 2026.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1310")) func notificationPermissionKeepsAPageAwake() {
+        #expect(TabSleepPolicy.refusal(freezingReasons: ["has notification permission"]) == "notifications")
+        #expect(TabSleepPolicy.refusal(freezingReasons: ["holding Web Lock", "has notification permission"]) == "notifications")
     }
 
     @Test func pressureLevels() {
@@ -255,5 +262,24 @@ struct TabSleepPolicyTests {
         let shown = TabSleepPolicy.recentlyShown(kept + others, visible: [kept[0].id], count: 3)
         #expect(shown == Set(others.map(\.id)))
         #expect(TabSleepPolicy.timer(.fourHours).candidates(kept + others, visible: [kept[0].id], protectedRecent: 3, now: now) == [])
+    }
+
+    /// Caches that come back on their own (the switcher's thumbnails of hidden tabs, PR #2030; decoded favicons, PR #2028)
+    /// go only at critical pressure: at warning, which an 8 GB Mac reports often, every hidden tab's card in the switcher
+    /// would have shown empty and every sidebar rebuild read its icons from disk.
+    @Test func onlyCriticalPressureDropsCaches() {
+        #expect(TabSleepPolicy.dropsCachesUnderPressure(.critical))
+        #expect(!TabSleepPolicy.dropsCachesUnderPressure(.warning))
+        #expect(!TabSleepPolicy.dropsCachesUnderPressure(.normal))
+        #expect(!TabSleepPolicy.dropsCachesUnderPressure(.unknown))
+    }
+
+    /// Escalating from warning to critical memory pressure runs immediately instead of waiting out the warning cooldown.
+    @Test func criticalEscalationOverridesWarningCooldown() {
+        let justSwept = now.addingTimeInterval(-5)
+        #expect(TabSleepPolicy.sweepsForPressure(.critical, enabled: true, lastSweep: justSwept, lastLevel: .warning, now: now))
+        #expect(!TabSleepPolicy.sweepsForPressure(.warning, enabled: true, lastSweep: justSwept, lastLevel: .warning, now: now))
+        #expect(!TabSleepPolicy.sweepsForPressure(.critical, enabled: true, lastSweep: now.addingTimeInterval(-20), lastLevel: .critical, now: now))
+        #expect(!TabSleepPolicy.sweepsForPressure(.critical, enabled: false, lastSweep: justSwept, lastLevel: .warning, now: now))
     }
 }

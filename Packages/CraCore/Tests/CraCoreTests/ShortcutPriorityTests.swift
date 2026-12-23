@@ -29,15 +29,41 @@ struct ShortcutPriorityTests {
         #expect(ShortcutPriority.useBoth.takesBeforePage(repeatOffered: true))
     }
 
-    /// Until the user picks, every action does what it did before the choice: the reserved ones
-    /// (new tab, close tab, tab and space switches…) prefer Cra, everything else prefers websites.
+    /// Until the user picks, an action Arc has starts at Arc's priority (#2135); Cra's own keep what they did
+    /// before the choice: the reserved ones prefer Cra, everything else prefers websites.
     @Test(.bug("https://github.com/VictorKildahl/cra/issues/374"), arguments: [
-        ("newTab", ShortcutPriority.preferCra), ("closeTab", .preferCra), ("editURL", .preferCra), ("toggleSidebar", .preferCra),
-        ("item1", .preferCra), ("item9", .preferCra), ("space3", .preferCra), ("moveTabToSpace9", .preferCra), ("nextSpace", .preferCra),
-        ("find", .preferWebsites), ("reload", .preferWebsites), ("goBack", .preferWebsites), ("pinTab", .preferWebsites),
-        ("item10", .preferWebsites), ("someFutureAction", .preferWebsites),
+        ("newTab", ShortcutPriority.preferCra), ("closeTab", .preferCra), ("editURL", .preferCra), ("toggleSidebar", .useBoth),
+        ("item1", .preferWebsites), ("item9", .preferWebsites), ("space3", .preferWebsites), ("moveTabToSpace9", .preferCra),
+        ("nextSpace", .preferWebsites), ("find", .preferWebsites), ("reload", .preferWebsites), ("goBack", .preferWebsites),
+        ("pinTab", .useBoth), ("item10", .preferWebsites), ("someFutureAction", .preferWebsites),
     ])
     func defaultsAreTodaysBehaviour(action: String, priority: ShortcutPriority) {
+        #expect(ShortcutPriority.defaultPriority(for: action) == priority)
+    }
+
+    /// Each shortcut starts where Arc 1.178's Settings ▸ Shortcuts has it, read row by row in Arc on 19 Dec 2026
+    /// (GitHub #2135). Go Back and Forward stay Prefer Websites: Cra gives an action one priority, and Arc's
+    /// alternate keys (⌘← and ⌘→, which move the caret in a text field) prefer websites.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/2135"), arguments: [
+        // Use Both in Arc
+        ("toggleSidebar", ShortcutPriority.useBoth), ("toggleToolbar", .useBoth), ("addSplitView", .useBoth),
+        ("closeSplitPane", .useBoth), ("devTools", .useBoth), ("inspectElement", .useBoth), ("pinTab", .useBoth),
+        ("print", .useBoth), ("viewSource", .useBoth), ("joinNextMeeting", .useBoth), ("toggleDeveloperMode", .useBoth),
+        ("revealTab", .useBoth),
+        // Prefer Arc in Arc
+        ("newTab", .preferCra), ("newWindow", .preferCra), ("newIncognitoWindow", .preferCra), ("newLittleWindow", .preferCra),
+        ("closeTab", .preferCra), ("closeWindow", .preferCra), ("reopenClosedTab", .preferCra), ("editURL", .preferCra),
+        ("nextTab", .preferCra), ("previousTab", .preferCra), ("recentTab", .preferCra), ("recentTabBackward", .preferCra),
+        ("copyURL", .preferCra), ("copyURLMarkdown", .preferCra), ("copyURLQuote", .preferCra),
+        // Prefer Websites in Arc
+        ("item1", .preferWebsites), ("item8", .preferWebsites), ("item9", .preferWebsites), ("space1", .preferWebsites),
+        ("space9", .preferWebsites), ("nextSpace", .preferWebsites), ("previousSpace", .preferWebsites),
+        ("settings", .preferWebsites), ("newBlankWindow", .preferWebsites), ("jsConsole", .preferWebsites),
+        ("openLibrary", .preferWebsites), ("clearToday", .preferWebsites), ("viewArchive", .preferWebsites),
+        ("find", .preferWebsites), ("reload", .preferWebsites), ("zoomIn", .preferWebsites), ("splitPane1", .preferWebsites),
+        ("goBack", .preferWebsites), ("goForward", .preferWebsites),
+    ])
+    func defaultsAreArcs(action: String, priority: ShortcutPriority) {
         #expect(ShortcutPriority.defaultPriority(for: action) == priority)
     }
 
@@ -89,6 +115,43 @@ struct ShortcutPriorityTests {
         presses.pageLeft("find")
         let r9 = presses.beforePage("find", at: 11)
         #expect(!r9)
+    }
+
+    /// The "again" toast comes as soon as the page has had a moment to hand the press back, as Arc's does,
+    /// not half a second later (GitHub #2135).
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/2135"))
+    func useBothOffersWithinAFifthOfASecond() {
+        #expect(UseBothPresses.offerAfter <= 0.2)
+        var presses = UseBothPresses()
+        _ = presses.beforePage("toggleSidebar", at: 10)
+        let kept = presses.pageKept("toggleSidebar", pressedAt: 10, now: 10 + UseBothPresses.offerAfter, offerTime: 4.85)
+        #expect(kept)
+    }
+
+    /// Arc's toast: the keys in a cap, then "again to <action>", with "Edit the shortcut ↗" under it (GitHub #2135).
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/2135"), arguments: [
+        ("Hide Sidebar", "again to Hide Sidebar"),
+        ("Settings…", "again to Settings"),
+        ("Find…", "again to Find"),
+    ])
+    func useBothToastSaysItLikeArc(action: String, text: String) {
+        #expect(UseBothPresses.againText(action) == text)
+    }
+
+    /// A slow page that hands the press back after the toast came: Cra ran the shortcut, so the
+    /// toast that offered it goes as well (GitHub #2135).
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/2135"))
+    func useBothLateAnswerTakesTheToastAway() {
+        var presses = UseBothPresses()
+        _ = presses.beforePage("find", at: 10)
+        let early = presses.pageLeft("find")
+        #expect(!early)
+        _ = presses.beforePage("find", at: 11)
+        _ = presses.pageKept("find", pressedAt: 11, now: 11.2, offerTime: 4.85)
+        let late = presses.pageLeft("find")
+        #expect(late)
+        let again = presses.pageLeft("find")
+        #expect(!again)
     }
 
     /// The offer ends with the toast, is for that shortcut only, and a held key's repeats aren't presses.

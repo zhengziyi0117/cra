@@ -27,7 +27,8 @@ final class BoostEditorController {
     }
 
     func open(_ boost: Boost, over window: NSWindow, page: PageActions) {
-        close()
+        // Opening the same Boost again (after a drag) isn't closing it.
+        close(finished: model?.boost.id != boost.id)
         let m = BoostEditorModel(boost: boost)
         m.page = page
         m.devToolsOpen = page.devToolsOpen()
@@ -116,7 +117,7 @@ final class BoostEditorController {
     /// its right edge. The window's shadow can't scale, so the content carries one meanwhile.
     private func growIn(_ panel: NSPanel, _ view: NSView) {
         view.wantsLayer = true
-        guard let layer = view.layer, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        guard let layer = view.layer, !ReduceMotion.isOn else { return }
         let b = view.bounds
         let s = BoostEditorMotion.openScale
         // The layer scales about its anchor point; move the pivot to the right edge's middle.
@@ -146,9 +147,12 @@ final class BoostEditorController {
         CATransaction.commit()
     }
 
-    func close() {
+    func close() { close(finished: true) }
+
+    private func close(finished: Bool) {
         model?.finishZap()
         model?.finishPicking()
+        if finished, let id = model?.boost.id { BoostStore.shared.editorClosed(id) }
         if let panel { panel.parent?.removeChildWindow(panel); panel.orderOut(nil) }
         panel = nil
         model = nil
@@ -197,6 +201,22 @@ final class BoostEditorController {
         }
     }
 
+    /// cra://debug?boostHeader=<name>: the boost renamed to <name>, then where the header's Done and Undo
+    /// buttons sit, from the panel's left and right edges (negative: pushed out of the panel). Logs
+    /// "boost header: done=<x> undo=<x>". A long name pushed both out, so neither could be clicked.
+    func debugHeader(name: String) {
+        guard let model else { return CraLog.note("boost header: no editor") }
+        if model.showingCode { model.setCode(false) }
+        model.change { $0.name = name }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            guard let root = self?.panel?.contentView else { return CraLog.note("boost header: no editor") }
+            guard let done = DialogClick.frames["Boost Done"], let undo = DialogClick.frames["Boost Undo"] else {
+                return CraLog.note("boost header: buttons not drawn")
+            }
+            CraLog.note("boost header: done=\(Int(done.minX.rounded())) undo=\(Int((root.bounds.width - undo.maxX).rounded()))")
+        }
+    }
+
     private static func textView(in view: NSView) -> NSTextView? {
         if let tv = view as? NSTextView { return tv }
         for v in view.subviews { if let tv = textView(in: v) { return tv } }
@@ -229,7 +249,7 @@ final class BoostEditorController {
         f.origin.x = f.maxX - width
         f.size.width = width
         // Arc: Code widens the panel in 0.35 s, Back narrows it in 0.13 s, both easing out.
-        guard duration > 0, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { panel.setFrame(f, display: true); return }
+        guard duration > 0, !ReduceMotion.isOn else { panel.setFrame(f, display: true); return }
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = duration
             ctx.timingFunction = Self.easeOut
@@ -386,7 +406,7 @@ private struct BoostEditorView: View {
                         .frame(width: 40, height: 40).contentShape(Rectangle())
                 }
             }
-            .buttonStyle(.plain).help("Done")
+            .buttonStyle(.plain).help("Done").clickTarget("Boost Done")
             Spacer(minLength: 0)
             Menu {
                 Button("Rename this Boost…") { rename() }
@@ -405,12 +425,13 @@ private struct BoostEditorView: View {
                     Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(BoostStyle.ink)
                 }
             }
-            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
             Button { model.undo() } label: {
                 Image(systemName: "arrow.counterclockwise").font(.system(size: 14, weight: .semibold)).frame(width: 40, height: 40)
             }
             .buttonStyle(.plain).foregroundStyle(model.history.isEmpty ? Color(white: 0.75) : BoostStyle.ink).disabled(model.history.isEmpty).help("Undo")
+            .clickTarget("Boost Undo")
         }
         .frame(height: 40)
         // Arc's header is a shade darker than the panel under it (#1045).

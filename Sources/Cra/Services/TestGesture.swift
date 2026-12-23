@@ -5,6 +5,21 @@ import AppKit
 /// the pointer and the front app stay put.
 @MainActor
 enum TestGesture {
+    /// Screen scenarios can send clicks and keys to the window the user is working in.
+    /// A test copy behind another app has a front window but no key window.
+    /// A panel drawn in its browser window (InWindowPanel, #1927) takes its events through that window, at the same place
+    /// on screen; any other window takes them itself.
+    static func routed(_ window: NSWindow, _ point: NSPoint = .zero) -> (window: NSWindow, point: NSPoint) {
+        guard let p = window as? InWindowPanel, p.hosted, let host = p.hostWindow else { return (window, point) }
+        return (host, NSPoint(x: p.frame.minX + point.x - host.frame.minX, y: p.frame.minY + point.y - host.frame.minY))
+    }
+
+    private static func inputWindow(_ window: NSWindow) -> NSWindow {
+        let window = routed(window).window
+        guard ProcessInfo.processInfo.environment["CRA_TEST_INPUT_WINDOW"] == "front" else { return window }
+        return NSApp.keyWindow ?? NSApp.orderedWindows.first { $0.isVisible && $0.canBecomeKey } ?? window
+    }
+
     static func scroll(by dy: CGFloat, steps: Int, at point: NSPoint, in window: NSWindow, interval: TimeInterval = 1.0 / 120) {
         guard let root = window.contentView?.superview,
               let sv = root.hitTest(point)?.enclosingScrollView else { NSLog("Cra TestGesture: no scroll view"); return }
@@ -27,12 +42,16 @@ enum TestGesture {
     /// `gap`: seconds between a multi-click's presses, still counted as one double-click (#1087: a slower pair).
     static func click(at point: NSPoint, in window: NSWindow, clicks: Int = 1, modifiers: NSEvent.ModifierFlags = [],
                       right: Bool = false, gap: TimeInterval = 0) {
+        let (window, point) = routed(window, point)
+        let target = inputWindow(window)
+        // clickAt measures from the top left, even when the front window is a different height.
+        let location = NSPoint(x: point.x, y: point.y + (target.frame.height - window.frame.height))
         let (down, up): (NSEvent.EventType, NSEvent.EventType) = right ? (.rightMouseDown, .rightMouseUp) : (.leftMouseDown, .leftMouseUp)
         // A double-click is two presses, the second with clickCount 2, as AppKit counts them.
         func press(_ count: Int) {
             for (type, pressure) in [(down, Float(1)), (up, 0)] {
-                guard let e = NSEvent.mouseEvent(with: type, location: point, modifierFlags: modifiers, timestamp: ProcessInfo.processInfo.systemUptime,
-                                                 windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: count,
+                guard let e = NSEvent.mouseEvent(with: type, location: location, modifierFlags: modifiers, timestamp: ProcessInfo.processInfo.systemUptime,
+                                                 windowNumber: target.windowNumber, context: nil, eventNumber: 0, clickCount: count,
                                                  pressure: pressure) else { return }
                 post(e)
             }
@@ -67,6 +86,7 @@ enum TestGesture {
     /// One left-button event at a point of the window, through the app's event queue: a press held
     /// (`.leftMouseDown`) or let go (`.leftMouseUp`), as the pointer's.
     static func button(_ type: NSEvent.EventType, at point: NSPoint, in window: NSWindow) {
+        let (window, point) = routed(window, point)
         guard let e = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                                          windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
                                          pressure: type == .leftMouseDown ? 1 : 0) else { return }
@@ -77,6 +97,7 @@ enum TestGesture {
     /// there, through the app's event queue as `click`'s are: the view under the press gets the
     /// drags, as the pointer's would (a drag on the sidebar's empty space, #547).
     static func drag(from point: NSPoint, by delta: NSPoint, steps: Int = 4, in window: NSWindow) {
+        let (window, point) = routed(window, point)
         let steps = max(steps, 1)
         var events: [(NSEvent.EventType, NSPoint, Float)] = [(.leftMouseDown, point, 1)]
         for i in 1...steps {
@@ -95,6 +116,7 @@ enum TestGesture {
     /// A middle click (button 2) at a point of the window, through the app's event queue: the window's
     /// event monitors and the view under it get it as they get the mouse's.
     static func middleClick(at point: NSPoint, in window: NSWindow) {
+        let (window, point) = routed(window, point)
         for type in [NSEvent.EventType.otherMouseDown, .otherMouseUp] {
             guard let cg = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                                               windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
@@ -151,23 +173,27 @@ enum TestGesture {
     }
 
     static func key(_ characters: String, keyCode: UInt16, modifiers: NSEvent.ModifierFlags, in window: NSWindow, fromKeyboard: Bool = false) {
+        let target = inputWindow(window)
         for type in [NSEvent.EventType.keyDown, .keyUp] {
             guard let e = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: modifiers, timestamp: ProcessInfo.processInfo.systemUptime,
-                                           windowNumber: window.windowNumber, context: nil, characters: characters,
+                                           windowNumber: target.windowNumber, context: nil, characters: characters,
                                            charactersIgnoringModifiers: characters, isARepeat: false, keyCode: keyCode) else { return }
             NSApp.postEvent(asTyped(e, fromKeyboard: fromKeyboard), atStart: false)
         }
     }
 
     /// A key press handed to a page's view as CraApplication.sendEvent forwards one to the page that has
-    /// the keyboard, for a background test copy, whose windows are never key: CEF's OnPreKeyEvent, the
-    /// page's own handlers and OnKeyEvent see it as they see a typed one (who gets a shortcut, #374).
+    /// the keyboard, for a background test copy, whose windows are never key: the bridge's key check before
+    /// the page, the page's own handlers and the one after see it as they see a typed one (who gets a shortcut, #374).
     /// The page's view is found under `roots` (Chromium's own window when Chrome hosts the page), else
     /// it is `window`'s first responder (an embedded page that has the keyboard).
+    /// `throughQueue`: posted into the application's event queue, as a typed key comes, its key monitors first (#1955).
     /// `throughApp`: through the application's sendEvent:, its key monitors first, as a typed key comes in to
     /// a page in Cra's own window (⌘Z's undo close is decided there, #1010).
+    /// `label`: logs "page key <label>: page|window", whether the page's view had the key down or the window kept it. A view
+    /// with a text field focused asks macOS's text input about a key first, which beeps at a command it doesn't know.
     static func pageKey(_ characters: String, keyCode: UInt16, modifiers: NSEvent.ModifierFlags, in roots: [NSView], window: NSWindow?,
-                        fromKeyboard: Bool = false, throughApp: Bool = false) {
+                        fromKeyboard: Bool = false, throughApp: Bool = false, throughQueue: Bool = false, label: String? = nil) {
         func isPage(_ v: NSView) -> Bool { NSStringFromClass(type(of: v)) == "RenderWidgetHostViewCocoa" }
         func pageView(_ v: NSView) -> NSView? { isPage(v) ? v : v.subviews.lazy.compactMap(pageView).first }
         let focused = (window?.firstResponder as? NSView).flatMap { isPage($0) ? $0 : nil }
@@ -176,11 +202,45 @@ enum TestGesture {
             return
         }
         target.makeFirstResponder(view)
+        let watch = label.flatMap { _ in KeyDownWatch(view) }
+        defer {
+            if let label { CraLog.note("page key \(label): \(watch.map { $0.stop() ? "page" : "window" } ?? "not watched")") }
+        }
         for type in [NSEvent.EventType.keyDown, .keyUp] {
             guard let e = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: modifiers, timestamp: ProcessInfo.processInfo.systemUptime,
                                            windowNumber: target.windowNumber, context: nil, characters: characters,
                                            charactersIgnoringModifiers: characters, isARepeat: false, keyCode: keyCode) else { return }
-            if throughApp { NSApp.sendEvent(asTyped(e, fromKeyboard: fromKeyboard)) } else { target.sendEvent(asTyped(e, fromKeyboard: fromKeyboard)) }
+            // `throughQueue`: into the app's event queue, as a typed key comes, so the app's key monitors see it on the way (#1955).
+            if throughQueue { NSApp.postEvent(asTyped(e, fromKeyboard: fromKeyboard), atStart: false) }
+            else if throughApp { NSApp.sendEvent(asTyped(e, fromKeyboard: fromKeyboard)) } else { target.sendEvent(asTyped(e, fromKeyboard: fromKeyboard)) }
+        }
+    }
+
+    /// Whether a view's `keyDown:` runs between its making and `stop()`, which puts the view's own method back.
+    @MainActor
+    private final class KeyDownWatch {
+        private let method: Method
+        private let original: IMP
+        private var heard = false
+
+        init?(_ view: NSView) {
+            let selector = #selector(NSResponder.keyDown(with:))
+            guard let method = class_getInstanceMethod(type(of: view), selector) else { return nil }
+            self.method = method
+            original = method_getImplementation(method)
+            typealias KeyDown = @convention(c) (NSView, Selector, NSEvent) -> Void
+            let run = unsafeBitCast(original, to: KeyDown.self)
+            let block: @convention(block) (NSView, NSEvent) -> Void = { [weak self] view, event in
+                MainActor.assumeIsolated { self?.heard = true }
+                run(view, selector, event)
+            }
+            method_setImplementation(method, imp_implementationWithBlock(block))
+        }
+
+        func stop() -> Bool {
+            let block = method_setImplementation(method, original)
+            imp_removeBlock(block)
+            return heard
         }
     }
 
@@ -198,8 +258,11 @@ enum TestGesture {
     /// is the touch-down's scroll cancelled (#573). AppKit hands events only to a window that is
     /// ordered in.
     static func pinch(_ steps: [CGFloat], at point: NSPoint, in window: NSWindow) {
+        // Events carrying a window number start in screen coordinates; AppKit converts
+        // their location back into that window. The unaddressed scroll stays window-local.
+        let screenPoint = window.convertPoint(toScreen: point)
         let magnify = { (phase: TrackpadPhase, m: Double) in
-            if let e = trackpadMagnify(phase, by: m, at: point, to: window) { NSApp.sendEvent(e) }
+            if let e = trackpadMagnify(phase, by: m, at: screenPoint, to: window) { NSApp.sendEvent(e) }
         }
         trackpadScroll(.mayBegin, at: point).map(window.sendEvent)
         magnify(.mayBegin, 0)

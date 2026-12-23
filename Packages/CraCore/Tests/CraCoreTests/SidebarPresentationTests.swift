@@ -21,6 +21,22 @@ struct SidebarPresentationTests {
         #expect(withTab.mayRetract)
     }
 
+    /// With New tab opens ▸ Home Page the window with no tab shows the home page, not Arc's blank window: hiding the
+    /// sidebar there hides it, and it goes when the pointer leaves, as over a page. Victor found ⌘S leaving it out over
+    /// the home page, and the pointer moving away didn't send it in.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1569"))
+    func theHomePageInAWindowWithNoTabLetsTheSidebarHide() {
+        let home = SidebarPresentation(sidebarVisible: false, hasSelectedTab: false, homePageFillsWindow: true)
+        #expect(home.mode == .hidden)
+        #expect(home.mayRetract)
+        // Docking it still docks it, and a folder's preview still keeps it out.
+        #expect(SidebarPresentation(sidebarVisible: true, hasSelectedTab: false, homePageFillsWindow: true).mode == .docked)
+        #expect(!SidebarPresentation(sidebarVisible: false, hasSelectedTab: false, folderPreviewOpen: true, homePageFillsWindow: true).mayRetract)
+        // Only the home page: New tab opens ▸ Command Bar (the default) keeps #483's blank window, held open.
+        #expect(HomePage.fillsEmptyWindow(opens: .homePage))
+        #expect(!HomePage.fillsEmptyWindow(opens: .commandBar))
+    }
+
     /// A docked sidebar is docked with or without a tab, and one floating over a full-screen page goes
     /// as it did.
     @Test func aDockedSidebarStaysDocked() {
@@ -48,5 +64,41 @@ struct SidebarPresentationTests {
                 #expect(!previewing.mayRetract)
             }
         }
+    }
+}
+
+/// ⌘S over a video in full screen (GitHub #1171): the sidebar comes out over the page, as in Arc, and the
+/// window's saved choice stays.
+struct SidebarToggleTests {
+    /// The report: in a full-screen YouTube video ⌘S showed nothing, docked or hidden. It slides the floating
+    /// sidebar out over the page now, whichever the saved choice, and the menu row says Show Sidebar.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1171"))
+    func commandSOverAFullscreenPageSlidesTheSidebarOut() {
+        for sidebarVisible in [false, true] {
+            let press = SidebarToggle(sidebarVisible: sidebarVisible, pageFullscreen: true, floatingOut: false)
+            #expect(press == .slideOver(out: true))
+            #expect(press.shows)
+        }
+    }
+
+    /// A second ⌘S slides it back, and the saved choice is never touched in full screen.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1171"))
+    func aSecondPressSlidesItBack() {
+        for sidebarVisible in [false, true] {
+            let press = SidebarToggle(sidebarVisible: sidebarVisible, pageFullscreen: true, floatingOut: true)
+            #expect(press == .slideOver(out: false))
+            #expect(!press.shows)
+        }
+    }
+
+    /// Outside full screen ⌘S docks or hides the sidebar as it always did, floating out or not (⌘S on a
+    /// floating sidebar docks it).
+    @Test func outsideFullScreenItDocksOrHides() {
+        for floatingOut in [false, true] {
+            #expect(SidebarToggle(sidebarVisible: false, pageFullscreen: false, floatingOut: floatingOut) == .choose(visible: true))
+            #expect(SidebarToggle(sidebarVisible: true, pageFullscreen: false, floatingOut: floatingOut) == .choose(visible: false))
+        }
+        #expect(SidebarToggle(sidebarVisible: false, pageFullscreen: false, floatingOut: false).shows)
+        #expect(!SidebarToggle(sidebarVisible: true, pageFullscreen: false, floatingOut: false).shows)
     }
 }

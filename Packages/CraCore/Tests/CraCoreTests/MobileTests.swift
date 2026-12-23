@@ -106,6 +106,20 @@ struct MobileChromeTests {
         #expect(incognito >= MobileSearchSheet.incognitoTrailingInset + 28 + MobileSearchSheet.incognitoLabelGap + 52)
     }
 
+    /// While the field is empty its text area stops short of the mic, so a right-to-left keyboard's
+    /// "Search..." and caret, at the right end, sit left of the mic and the incognito mask rather
+    /// than on them. Once typed, the clear button's 49 pt again.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1243"))
+    func theEmptyFieldsTextStopsShortOfTheMic() {
+        let field = CGRect(x: 0, y: 0, width: 360, height: 48)
+        let mic = MobileSearchSheet.micFrame(field: field)
+        let reserve = MobileSearchSheet.textTrailingReserve(incognitoWordWidth: nil, maskWidth: 28, micShown: true)
+        let textEnd = field.maxX - reserve
+        #expect(textEnd <= mic.midX - MobileSearchSheet.micGlyphHalfWidth - MobileSearchSheet.micTextGap)
+        #expect(textEnd < MobileSearchSheet.incognitoToggleFrame(field: field).minX)
+        #expect(MobileSearchSheet.textTrailingReserve(incognitoWordWidth: nil, maskWidth: 28, micShown: false) == 49)
+    }
+
     /// A drawer pulled up and let go heads for its open place at once instead of waiting where the
     /// finger left it for the keyboard, which froze it for a moment after a flick.
     @Test func aDrawerLetGoHeadsForItsPlaceBeforeTheKeyboardComes() {
@@ -154,6 +168,17 @@ struct MobileChromeTests {
         #expect(!light(incognito: true), "incognito's black bar in a light app")
         #expect(!light(page: true, incognito: true, overDrawer: true), "incognito's drawer over a light page")
         #expect(!light(floats: true), "the buttons floating over the home or the tab row")
+    }
+
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1620"))
+    func anIncognitoTabsRowButtonsTakeTheAppsAppearance() {
+        #expect(MobileBottomBar.darkAppearance(incognito: true, floats: false, drawerShowing: false))
+        #expect(!MobileBottomBar.darkAppearance(incognito: true, floats: true, drawerShowing: false))
+        #expect(MobileBottomBar.darkAppearance(incognito: true, floats: true, drawerShowing: true))
+        #expect(MobileBottomBar.darkAppearance(incognito: true, floats: false, drawerShowing: true))
+        #expect(!MobileBottomBar.darkAppearance(incognito: false, floats: false, drawerShowing: false))
+        #expect(!MobileBottomBar.darkAppearance(incognito: false, floats: true, drawerShowing: false))
+        #expect(!MobileBottomBar.darkAppearance(incognito: false, floats: true, drawerShowing: true))
     }
 
     /// The page is light when the status bar's text over it is dark; with no band, the app's own
@@ -395,6 +420,15 @@ struct MobileNewTabDrawerTests {
 }
 
 struct MobileSuggestionsTests {
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1325")) func anotherPortIsAnotherSuggestion() {
+        let apps = [MobileSuggestions.Site(title: "App A", url: "http://localhost:3000/"),
+                    MobileSuggestions.Site(title: "App B", url: "http://localhost:5173/")]
+        #expect(MobileSuggestions.siteMatches(typed: "localhost", in: apps).byHost.map(\.title) == ["App A", "App B"])
+        let spellings = [MobileSuggestions.Site(title: "X", url: "https://example.com/"),
+                         MobileSuggestions.Site(title: "Y", url: "https://www.example.com:443")]
+        #expect(MobileSuggestions.siteMatches(typed: "example", in: spellings).byHost.map(\.title) == ["X"])
+    }
+
     @Test(.bug("https://github.com/VictorKildahl/cra/issues/650")) func syncedSpaceSitesKeepTheirPlaceAndPhoneWins() {
         var a = SidebarDocument.fresh()
         var b = SidebarDocument.fresh()
@@ -544,6 +578,22 @@ struct MobileSuggestionsTests {
 }
 
 struct MobileTabsTests {
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1325")) func anotherPortDoesNotSwitchToThePinnedSite() {
+        var document = MobileTabsDocument()
+        let dev = MobileTab(url: "http://localhost:3000/", title: "Dev", lastActive: Self.start)
+        document.open(dev)
+        document.open(Self.tab("other", hoursAgo: 1))
+        #expect(document.tabToSwitchTo(forPinned: "http://localhost:5173/", incognito: false) == nil)
+        #expect(document.tabToSwitchTo(forPinned: "http://LOCALHOST:3000", incognito: false)?.id == dev.id)
+
+        var second = MobileTabsDocument()
+        let ex = MobileTab(url: "https://www.example.com:443/", title: "Example", lastActive: Self.start)
+        second.open(ex)
+        second.open(Self.tab("other", hoursAgo: 1))
+        #expect(second.tabToSwitchTo(forPinned: "https://example.com:8443/", incognito: false) == nil)
+        #expect(second.tabToSwitchTo(forPinned: "http://example.com", incognito: false)?.id == ex.id)
+    }
+
     static let start = Date(timeIntervalSince1970: 1_800_000_000)
 
     static func tab(_ name: String, hoursAgo: Double, incognito: Bool = false) -> MobileTab {
@@ -1197,6 +1247,29 @@ struct MobileTabCarouselTests {
         #expect(MobileTabCarousel.restingIndex(position: 2.05, velocity: -400, start: 2, count: 5, in: screen) == 3)
     }
 
+    /// A fast flick from a third of the way in carries 5–6 cards in Arc Search; Cra's coasted
+    /// a tenth of a second at any speed, so it took a long drag from the edge to get there. Up to
+    /// the recording's hardest flick a flick still moves one card.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1218"))
+    func aFastFlickCarriesSeveralCards() {
+        let phone = CGSize(width: 393, height: 852)
+        // From a third of the way between cards 9 and 8 of twelve, towards older tabs.
+        for (speed, least, most) in [(CGFloat(3500), 4, 5), (4000, 5, 6), (5000, 6, 8)] {
+            let index = MobileTabCarousel.restingIndex(position: 8.67, velocity: speed, start: 9, count: 12, in: phone)
+            #expect((least...most).contains(9 - index), "\(speed) pt/s carried \(9 - index) cards")
+        }
+        #expect(MobileTabCarousel.restingIndex(position: 8.67, velocity: 1970, start: 9, count: 12, in: phone) == 8)
+        #expect(MobileTabCarousel.flickReach(speed: -4000) == MobileTabCarousel.flickReach(speed: 4000))
+        // The row starts its coast at the finger's speed and slows into the card without passing it.
+        let pitch = MobileTabCarousel.pitch(in: phone)
+        let from: CGFloat = 8.67, velocity = -4000 / pitch
+        let index = MobileTabCarousel.restingIndex(position: from, velocity: 4000, start: 9, count: 12, in: phone)
+        let coast = MobileTabCarousel.Settle(from: from, velocity: velocity, target: CGFloat(index))
+        let dt = 0.0001
+        #expect(abs((coast.position(after: dt) - from) / dt - velocity) < 0.01, "it starts at the finger's speed")
+        #expect(stride(from: 0.0, to: 4, by: 1.0 / 60).allSatisfy { coast.position(after: $0) >= coast.target })
+    }
+
     /// Let go, Arc Search's row keeps the finger's speed and slows into the card's place by the
     /// same share every frame, never passing it (Pri's recording, 25 Nov 2026, 60 fps). Cra's
     /// stopped dead and started again on a spring from standstill.
@@ -1228,6 +1301,43 @@ struct MobileTabCarouselTests {
         #expect(MobileTabCarousel.closes(translation: -40, velocity: -900))
         #expect(!MobileTabCarousel.closes(translation: -40, velocity: -100))
         #expect(!MobileTabCarousel.closes(translation: 200, velocity: 900))
+    }
+
+    /// A flick fast enough throws the card away even when it ends before the drag has moved it: UIKit can recognise a
+    /// quick pan and end it in one batch of touches, with no distance yet (8 Dec 2026, XCUITest's 4,000 pt/s swipe up kept
+    /// the card three runs in eight). Slow, or down, it still stays.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1218"))
+    func aFlickThrowsTheCardAwayBeforeItHasMoved() {
+        #expect(MobileTabCarousel.closes(translation: 0, velocity: -4000))
+        #expect(MobileTabCarousel.closes(translation: -5, velocity: -2500))
+        #expect(!MobileTabCarousel.closes(translation: 0, velocity: -1500))
+        #expect(!MobileTabCarousel.closes(translation: 0, velocity: 4000))
+    }
+
+    /// A thrown card leaves at Arc Search's speed whatever the swipe's, slowing evenly to a stop off the top, and
+    /// doesn't fade (#1218). Cra first took 0.28 s from a standstill, easing in and fading; then it left at the swipe's
+    /// own speed, so a card let go slowly past the distance crept off at 1,200 pt a second where Arc's shoots off.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1218"))
+    func aThrownCardLeavesAtArcSearchsSpeed() {
+        #expect(MobileTabCarousel.throwSpeed == 5400)
+        // Starting at the curve's slope at 0 (2 for 2t - t²) times the average speed.
+        for travel: CGFloat in [250, 800] {
+            let duration = CGFloat(MobileTabCarousel.throwDuration(travel: travel))
+            #expect(abs(2 * travel / duration - MobileTabCarousel.throwSpeed) < 1, "over \(travel) pt")
+        }
+        // A card let go high up has less way to go and lands sooner, at the same start speed.
+        #expect(MobileTabCarousel.throwDuration(travel: 250) < MobileTabCarousel.throwDuration(travel: 800))
+        #expect(MobileTabCarousel.throwDuration(travel: 800) < 0.3)
+        #expect(MobileTabCarousel.throwDuration(travel: -20) == 0)
+        // The curve: way done = 2t - t², so it leaves fast and comes to rest at the end.
+        let (c1, c2) = MobileTabCarousel.throwCurve
+        for t in stride(from: 0.0, through: 1.0, by: 0.125) {
+            let s = CGFloat(t), u = 1 - s
+            let x = 3 * u * u * s * c1.x + 3 * u * s * s * c2.x + s * s * s
+            let y = 3 * u * u * s * c1.y + 3 * u * s * s * c2.y + s * s * s
+            #expect(abs(x - s) < 0.0001 && abs(y - (2 * s - s * s)) < 0.0001, "at \(t)")
+        }
+        #expect(!MobileTabCarousel.thrownCardFades)
     }
 }
 
@@ -1339,6 +1449,14 @@ struct MobileTabRowTests {
 }
 
 struct MobilePageMenuTests {
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1324"))
+    func theBarPlusStaysHiddenWhileSearchOrTheMenuIsUp() {
+        #expect(MobilePageMenu.barPlusShows(searching: false, menuUp: false))
+        #expect(!MobilePageMenu.barPlusShows(searching: false, menuUp: true))
+        #expect(!MobilePageMenu.barPlusShows(searching: true, menuUp: false))
+        #expect(!MobilePageMenu.barPlusShows(searching: true, menuUp: true))
+    }
+
     /// The capsule grows out of the plus and folds back into it, measured from the menu's top: wholly the plus at 0,
     /// wholly itself at 1, the plus's glyph and the capsule's controls never in together (asked for on 30 Nov 2026).
     @Test func theAddressCapsuleFoldsIntoThePlus() {
@@ -1375,8 +1493,26 @@ struct MobilePageMenuTests {
         #expect(wide.allSatisfy { $0.width == $0.height }, "every sheet width keeps the buttons square")
         let three = MobilePageMenu.tileFrames(count: 3, width: 440)
         #expect(abs(three[1].midX - 220) < 0.01)
-        #expect(MobilePageMenu.tiles(canSummarize: false) == [.findOnPage, .pin, .share])
+        #expect(MobilePageMenu.tiles(canSummarize: true) == [.findOnPage, .summarize, .pin, .share])
         #expect(MobilePageMenu.displayOptions.map(\.label) == ["Translate", "Reader Mode", "Page Zoom", "Request Desktop Site"])
+    }
+
+    /// Without Apple Intelligence the top row kept an empty slot where Summarize goes; Arc Search
+    /// puts Reader Mode there (#1353), and it closes Reader again as "Exit Reader Mode".
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1353"))
+    func readerModeTakesSummarizesSlotWithoutTheModel() {
+        #expect(MobilePageMenu.tiles(canSummarize: false) == [.findOnPage, .readerMode, .pin, .share])
+        #expect(MobilePageMenu.tiles(canSummarize: false).map(\.label) == ["Find on Page", "Reader Mode", "Pin", "Share"])
+        #expect(MobilePageMenu.readerLabel(isReader: false) == "Reader Mode")
+        #expect(MobilePageMenu.readerLabel(isReader: true) == "Exit Reader Mode")
+        #expect(MobilePageMenu.displayOptions.contains(.readerMode))
+    }
+
+    /// The Reader Mode tile closes the menu at once, so it ticks as the finger comes down only (#1353).
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1353"))
+    func theReaderModeTileTicksOnPressOnly() {
+        #expect(MobilePressHaptics.tick(for: "menu-tile-readerMode", edge: .down) == .press)
+        #expect(MobilePressHaptics.tick(for: "menu-tile-readerMode", edge: .up) == nil)
     }
 
     @Test func zoomStepsByTenthsWithinLimits() {
@@ -1458,6 +1594,39 @@ struct MobileBlocklistTests {
 }
 
 struct MobileSwipeTests {
+    @Test func aFavoriteSwipesOnlySidewaysAndOnlyLeftUntilOpen() {
+        typealias Row = MobileSwipe.FavoriteRow
+        #expect(Row.starts(velocity: CGPoint(x: -400, y: 50), isOpen: false))
+        #expect(!Row.starts(velocity: CGPoint(x: 400, y: 50), isOpen: false), "rightwards on a closed row")
+        #expect(Row.starts(velocity: CGPoint(x: 400, y: 50), isOpen: true), "rightwards closes an open row")
+        #expect(!Row.starts(velocity: CGPoint(x: -300, y: 250), isOpen: false), "too steep: the list scrolls")
+    }
+
+    @Test func aFavoriteSwipeFollowsTheFingerThenStretches() {
+        typealias Row = MobileSwipe.FavoriteRow
+        #expect(Row.offset(start: 0, translation: -40) == 40)
+        #expect(Row.offset(start: 0, translation: 30) == 0, "no further than closed")
+        #expect(Row.offset(start: 88, translation: 20) == 68, "an open row dragged back")
+        #expect(Row.offset(start: 0, translation: -188) == 118, "past Remove's width, a third as far")
+    }
+
+    @Test func aFavoriteSettlesOpenPastHalfOrFlickedLeft() {
+        typealias Row = MobileSwipe.FavoriteRow
+        #expect(Row.opens(offset: 50, velocity: 0, cancelled: false))
+        #expect(!Row.opens(offset: 40, velocity: 0, cancelled: false))
+        #expect(Row.opens(offset: 10, velocity: -500, cancelled: false), "flicked left")
+        #expect(!Row.opens(offset: 80, velocity: 500, cancelled: false), "flicked right")
+        #expect(!Row.opens(offset: 80, velocity: 0, cancelled: true))
+    }
+
+    @Test func anOpenFavoriteClosesAsAnotherIsSwipedOpen() {
+        typealias Row = MobileSwipe.FavoriteRow
+        #expect(Row.yieldingOffset(to: 0) == 88)
+        #expect(Row.yieldingOffset(to: 30) == 58)
+        #expect(Row.yieldingOffset(to: 88) == 0)
+        #expect(Row.yieldingOffset(to: 110) == 0, "on the rubber band")
+    }
+
     @Test func aDragCommitsByDistanceOrByAFlickInItsOwnDirection() {
         #expect(MobileSwipe.direction(translation: 150, velocity: 0, width: 393) == 1)
         #expect(MobileSwipe.direction(translation: -150, velocity: 0, width: 393) == -1)
@@ -1681,6 +1850,65 @@ struct MobileSummaryTests {
         #expect(MobileSummary.Answer(overview: " ", sections: []).cleaned == nil)
         #expect(MobileSummary.fakeAnswer(title: "T", text: "One. Two. Three.").sections.map(\.body) == ["Two.", "Three."])
     }
+
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1618")) func aSectionDropsItsEchoedSymbol() {
+        let answer = MobileSummary.Answer(overview: "SpaceX makes rockets.", sections: [
+            .init(title: "Reliable Launches", body: "Falcon 9 flies often. That sets it apart in the industry. clock.fill", symbol: "clock.fill"),
+            .init(title: "Reusable Rockets", body: " Boosters land and fly again, which increases efficiency.  rocket.fill\n", symbol: " rocket.fill "),
+            .init(title: "Only A Symbol", body: "leaf.fill", symbol: "leaf.fill"),
+            .init(title: "Another Name", body: "Crews train for months. heart.fill", symbol: "person.fill"),
+            .init(title: "A Plain Word", body: "Teams work around the clock", symbol: "clock"),
+        ])
+        #expect(answer.cleaned == MobileSummary.Answer(overview: "SpaceX makes rockets.", sections: [
+            .init(title: "Reliable Launches", body: "Falcon 9 flies often. That sets it apart in the industry.", symbol: "clock.fill"),
+            .init(title: "Reusable Rockets", body: "Boosters land and fly again, which increases efficiency.", symbol: "rocket.fill"),
+            .init(title: "Another Name", body: "Crews train for months. heart.fill", symbol: "person.fill"),
+            .init(title: "A Plain Word", body: "Teams work around the clock", symbol: "clock"),
+        ]))
+    }
+
+    /// The model refused a CNN Lite politics story ("May contain sensitive content"); asked again for plain
+    /// text under Apple's permissive guardrails it wrote one. Its overview and sections are read back from it.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1294")) func aPlainTextSummaryIsReadBackIntoItsSections() {
+        #expect(MobileSummary.plainInstructions.contains("## "))
+        let plain = """
+        Schumer will retire in 2028.
+        He spoke in New York.
+
+        ## The Decision
+        He chose his own time.
+
+        **Who Comes Next**
+        Schatz is seen as his successor.
+        More may run.
+
+        ### Empty
+
+        """
+        #expect(MobileSummary.answer(fromPlainText: plain) == MobileSummary.Answer(overview: "Schumer will retire in 2028. He spoke in New York.", sections: [
+            .init(title: "The Decision", body: "He chose his own time."),
+            .init(title: "Who Comes Next", body: "Schatz is seen as his successor. More may run."),
+        ]))
+        // No titles at all (measured: the permissive model wrote three paragraphs): the text is the overview.
+        #expect(MobileSummary.answer(fromPlainText: "First part.\n\nSecond part.") == MobileSummary.Answer(overview: "First part.\n\nSecond part.", sections: []))
+        #expect(MobileSummary.answer(fromPlainText: " \n ") == nil)
+        // A title over the opening paragraph too (measured on the CNN story): that paragraph is the overview.
+        #expect(MobileSummary.answer(fromPlainText: "## Schumer to retire\n\nHe retires in 2028.\n\n## Legacy\nMany laws.")
+            == MobileSummary.Answer(overview: "He retires in 2028.", sections: [.init(title: "Legacy", body: "Many laws.")]))
+        // The fake model's plain answer reads back as its typed one, for the UI test.
+        let page = "About Pizza. Dough rests. Ovens are hot. Naples has rules."
+        #expect(MobileSummary.answer(fromPlainText: MobileSummary.fakePlainText(title: "About Pizza", text: page))
+            == MobileSummary.fakeAnswer(title: "About Pizza", text: page).cleaned)
+    }
+
+    /// "Too little text" only when the page has too little text: a refusal said it on a 6,762-character article.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1294")) func onlyAShortPageIsCalledTooShort() {
+        let article = String(repeating: "Words about a thing. ", count: 20)
+        #expect(MobileSummary.Failure(text: "Sign in") == .tooLittleText)
+        #expect(MobileSummary.Failure(text: article) == .notWritten)
+        #expect(MobileSummary.Failure.tooLittleText.message == "This page has too little text to summarize.")
+        #expect(MobileSummary.Failure.notWritten.message == "Apple Intelligence couldn't summarize this page.")
+    }
 }
 
 struct MobileBrowseForMeTests {
@@ -1795,7 +2023,7 @@ struct MobileSpacesTests {
         #expect(spaces[0].rows[1].kind == .folder(open: false))
         #expect(spaces[0].rows[2].kind == .todayHeader)
         #expect(spaces[1].rows.isEmpty)
-        #expect(spaces[0].colors == SpaceTheme.presets[0].colors)
+        #expect(spaces[0].colors == SpaceTheme.firstSpace.colors)
         let opened = MobileSpaces.spaces(in: document, openFolders: [folder])
         #expect(opened[0].rows.map(\.title) == ["Inbox", "Work", "Docs", "Today", "news.example"])
         #expect(opened[0].rows.map(\.depth) == [0, 0, 1, 0, 0])
@@ -1967,14 +2195,42 @@ struct MobileFavoritesTests {
         #expect(favorites.sites[0].title == "example.org")
     }
 
-    @Test func fourShowUnderTheFieldInTheirOrder() throws {
+    /// Every favorite shows under the field, more than the four in view too, in their order.
+    @Test func everyFavoriteShowsUnderTheFieldInItsOrder() throws {
         var favorites = MobileFavorites()
-        for name in ["a", "b", "c", "d", "e"] { favorites.toggle(url: "https://\(name).example", title: name) }
+        for name in ["a", "b", "c", "d", "e", "f"] { favorites.toggle(url: "https://\(name).example", title: name) }
         favorites.move(from: 4, to: 0)
-        #expect(favorites.shown().map(\.title) == ["e", "a", "b", "c"])
+        #expect(favorites.shown().map(\.title) == ["e", "a", "b", "c", "d", "f"])
         let saved = try JSONEncoder().encode(favorites)
         #expect(try JSONDecoder().decode(MobileFavorites.self, from: saved) == favorites)
         #expect(try JSONDecoder().decode(MobileFavorites.self, from: Data("{}".utf8)).sites.isEmpty)
+    }
+
+    /// One site is pinned once, whatever its scheme, "www.", host case, trailing slash or fragment: the same page the
+    /// drawer switches to an open tab for (`MobileSuggestions.pageKey`). Each copy was pinned again, listed in the
+    /// drawer, and needed its own swipe to go.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1212")) func aSiteIsPinnedOnceWhateverItsSpelling() {
+        var favorites = MobileFavorites()
+        favorites.toggle(url: "https://example.com/", title: "Example")
+        for same in ["https://www.example.com/", "http://example.com", "https://EXAMPLE.com/", "https://example.com/#top"] {
+            #expect(favorites.contains(same), "\(same)")
+        }
+        #expect(!favorites.contains("https://example.com/other"))
+        #expect(!favorites.contains("https://example.com/?q=1"))
+        #expect(!favorites.contains("https://sub.example.com/"))
+        // Pin pressed on another spelling unpins the site.
+        let stillPinned = favorites.toggle(url: "https://www.example.com/", title: "Example")
+        #expect(!stillPinned)
+        #expect(favorites.shown().isEmpty)
+        // Another port is another site: two apps on one machine.
+        favorites.toggle(url: "http://localhost:3000/", title: "App")
+        #expect(favorites.contains("http://LOCALHOST:3000"))
+        #expect(!favorites.contains("http://localhost:8080/"))
+        #expect(favorites.contains("https://localhost:3000/"))
+        // A page that isn't on the web keeps its own address as its key.
+        favorites.toggle(url: "file:///tmp/a.html", title: "A")
+        #expect(favorites.contains("file:///tmp/a.html"))
+        #expect(!favorites.contains("file:///tmp/b.html"))
     }
 }
 
@@ -2352,6 +2608,25 @@ struct MobileDownloadsTests {
         #expect(try JSONDecoder().decode(MobileDownloads.self, from: saved) == downloads)
     }
 
+    /// A download from an incognito tab is listed while the app runs but never written to downloads.json, so nothing
+    /// on disk says where it came from, as on the Mac (#899). The file itself is in the Downloads folder, where the
+    /// user asked for it.
+    @Test func anIncognitoDownloadIsListedButNeverSaved() throws {
+        var downloads = MobileDownloads()
+        let normal = MobileDownloads.Item(name: "a.pdf", source: "https://www.example.com/a.pdf", date: Date(timeIntervalSince1970: 1), bytes: 2_048)
+        let secret = MobileDownloads.Item(name: "b.pdf", source: "https://private.example/b.pdf", date: Date(timeIntervalSince1970: 2),
+                                          bytes: 10, incognito: true)
+        downloads.add(normal)
+        downloads.add(secret)
+        #expect(downloads.items.map(\.name) == ["b.pdf", "a.pdf"])
+        #expect(downloads.saved.items == [normal])
+        let json = String(decoding: try JSONEncoder().encode(downloads.saved), as: UTF8.self)
+        #expect(!json.contains("private.example"))
+        // The flag itself never reaches the file; an older Cra reads what this one writes.
+        #expect(!json.contains("incognito"))
+        #expect(try JSONDecoder().decode(MobileDownloads.self, from: Data(json.utf8)) == downloads.saved)
+    }
+
     /// GitHub #569: Continue Anyway allows the host the warning named, and only that host, for
     /// the rest of the run. (The load failing again after Continue Anyway was App Transport
     /// Security, which a web view's trust answer can't override; CertificateTests pins that in the app.)
@@ -2366,6 +2641,30 @@ struct MobileDownloadsTests {
         #expect(!exceptions.allows("www.self-signed.example"), "a subdomain is another host")
         exceptions.allow("self-signed.example")
         #expect(exceptions.hosts == ["self-signed.example"])
+    }
+
+    /// Continue Anyway in a private tab trusts the host in that tab alone, never in a normal tab; a normal tab's choice
+    /// isn't a private tab's either. Both went in one list for the whole app.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1210"))
+    func aPrivateTabsCertificateExceptionStaysInIt() {
+        var app = MobileCertificateExceptions()
+        var privateTab = MobileCertificateExceptions(), otherPrivateTab = MobileCertificateExceptions()
+        func list(incognito: Bool) -> MobileCertificateExceptions.Keeper { MobileCertificateExceptions.keeper(incognito: incognito) }
+        #expect(list(incognito: false) == .app)
+        #expect(list(incognito: true) == .tab)
+        func allows(_ host: String, _ tab: MobileCertificateExceptions, incognito: Bool) -> Bool {
+            (list(incognito: incognito) == .app ? app : tab).allows(host)
+        }
+        func allow(_ host: String, _ tab: inout MobileCertificateExceptions, incognito: Bool) {
+            if list(incognito: incognito) == .app { app.allow(host) } else { tab.allow(host) }
+        }
+        allow("self-signed.badssl.com", &privateTab, incognito: true)
+        #expect(allows("self-signed.badssl.com", privateTab, incognito: true))
+        #expect(!allows("self-signed.badssl.com", privateTab, incognito: false), "a normal tab still warns")
+        #expect(!allows("self-signed.badssl.com", otherPrivateTab, incognito: true), "another private tab still warns")
+        allow("expired.badssl.com", &privateTab, incognito: false)
+        #expect(!allows("expired.badssl.com", privateTab, incognito: true), "a normal tab's choice isn't a private tab's")
+        #expect(allows("expired.badssl.com", otherPrivateTab, incognito: false))
     }
 }
 
@@ -2416,6 +2715,28 @@ struct MobilePageBehindSearchTests {
         let card = MobilePageBehindSearch.transform(in: size, safeTop: 59)
         #expect(abs(open.scale - card.scale) < 1e-9 && abs(open.shiftDown - card.shiftDown) < 1e-9)
         #expect(MobilePageBehindSearch.transform(in: size, safeTop: 59, progress: 2).scale == card.scale)
+    }
+
+    /// As the card goes back, the page's top stays on the status bar's edge on screen and never above it, not even by a
+    /// rounding error: UIKit took a scroll view at 61.999 999 999 999 986 under a status bar ending at 62 as under it,
+    /// put in its scroll edge effect, and took it out mid-fade once the card reached 62, which left XCTest waiting
+    /// 60 s for the app's animations to end in about every other run of the iPhone UI tests (8 Dec 2026).
+    @Test func thePagesTopNeverRisesUnderTheStatusBar() {
+        for (size, safeTop) in [(CGSize(width: 402, height: 874), CGFloat(62)), (CGSize(width: 393, height: 852), 59),
+                                (CGSize(width: 440, height: 956), 62), (CGSize(width: 375, height: 667), 20)] {
+            var lowest = CGFloat.infinity
+            for step in 0...4000 {
+                let progress = CGFloat(step) / 4000
+                let card = MobilePageBehindSearch.transform(in: size, safeTop: safeTop, progress: progress)
+                let top = MobilePageBehindSearch.pageTop(band: safeTop, in: size, safeTop: safeTop, progress: progress)
+                // As UIKit places it: the page's view in a full-screen container scaled about its middle and moved down.
+                let moved = CGAffineTransform(translationX: 0, y: card.shiftDown).scaledBy(x: card.scale, y: card.scale)
+                let onScreen = CGPoint(x: 0, y: top - size.height / 2).applying(moved).y + size.height / 2
+                #expect(onScreen >= safeTop, "\(size) at \(progress): \(onScreen)")
+                lowest = min(lowest, onScreen)
+            }
+            #expect(lowest - safeTop < 0.01, "and on the edge, not below it: \(lowest)")
+        }
     }
 }
 
@@ -2695,7 +3016,9 @@ struct MobileBrowseFollowUpTests {
         let hit = MobileBrowseForMe.Hit(title: "Oven guide", url: "https://ovens.example/guide", snippet: "")
         let html = MobileBrowseForMe.pageHTML(query: "pizza ovens", answer: answer!, sources: [.init(hit: hit, title: "Oven guide", text: "")],
                                               searchURL: "https://www.google.com/search?q=pizza%20ovens")
-        #expect(html.contains("href=\"\(MobileBrowseForMe.tabAddress(query: "best ovens"))\""))
+        let expectedFollowUp = MobileBrowseForMe.tabAddress(query: "best ovens", context: [.init(query: "pizza ovens", title: "Ovens")])
+            .replacingOccurrences(of: "&", with: "&amp;")
+        #expect(html.contains("href=\"\(expectedFollowUp)\""))
         #expect(!html.contains(">pizza ovens</a>"), "the question itself is not offered again")
         #expect(html.contains("<h2>Sources</h2>") && html.contains("https://ovens.example/guide"))
     }
@@ -2703,34 +3026,202 @@ struct MobileBrowseFollowUpTests {
 
 /// The Spaces sheet's colour and text.
 struct MobileSpacesSheetTests {
-    @Test func darkSpacesGetWhiteTextAndLightOnesDark() {
-        let phantom = MobileSpaces.sheetStyle(colors: ["#181818", "#262626"])
-        #expect(phantom == .init(fill: "#696969", lightText: true))
-        #expect(MobileSpaces.sheetStyle(colors: ["#8A57B5"])?.lightText == true, "a purple like Arc Search's")
-        #expect(MobileSpaces.sheetStyle(colors: ["#C7CAFF", "#FFE5E5"])?.lightText == false)
-        #expect(MobileSpaces.sheetStyle(colors: []) == nil)
+    /// In light mode the sheet is the colour the Mac's sidebar shows, not the first colour washed toward white:
+    /// a punchy red on the Mac came out pale on the phone (#1446).
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1446"))
+    func lightSheetIsTheMacsSidebarColour() {
+        // A one-colour red at full intensity on Light: 74 % of the red over Arc's light material (96.5 % white),
+        // as the Mac draws it. The old wash gave #EE7E80, and an opaque theme at full intensity a third paler than on the Mac.
+        var red = SpaceTheme(colors: ["#E5383B"], intensity: 1, noise: 0, appearance: "light")
+        red.solid = true
+        let style = MobileSpaces.sheetStyle(theme: red)
+        #expect(style.fill == "#E9696C")
+        #expect(!style.lightText)
+        // Its text and folder are the Mac's: Arc's ink and Arc's folder tones of the red.
+        let tones = FolderTones(themeColor: "#E5383B", dark: false)
+        #expect(style.text == SpaceTheme.ink("#E5383B").hex)
+        #expect([style.folderEdge, style.folderFront, style.folderBack] == [tones.outline.hex, tones.front.hex, tones.back.hex])
+        // Lower, it is paler, as on the Mac.
+        red.intensity = 0.2
+        #expect(MobileSpaces.sheetStyle(theme: red).fill == "#F1BDBE")
+        // An opaque light preset at half intensity: pulled 30 % toward white, as the Mac's sidebar is.
+        #expect(MobileSpaces.sheetStyle(theme: SpaceTheme(colors: ["#C7CAFF", "#FFE5E5"], intensity: 0.5, noise: 0, appearance: "light")).fill == "#D8DAFF")
+        // A dark one stays dark, with white text and the Mac's white-over-sidebar folder.
+        let phantom = MobileSpaces.sheetStyle(theme: SpaceTheme(colors: ["#181818", "#262626"], intensity: 0.9, noise: 0, appearance: "dark"))
+        #expect(phantom.fill == "#171717")
+        #expect(phantom.lightText)
+        #expect(phantom.folderEdge == "#DCDCDC")
+        // Auto shows its light half, as macOS Light does.
+        let auto = SpaceTheme(light: SpaceTheme(colors: ["#F8D558"], intensity: 1, noise: 0, appearance: "light"),
+                              dark: SpaceTheme(colors: ["#010220"], intensity: 1, noise: 0, appearance: "dark"))
+        #expect(MobileSpaces.sheetStyle(theme: auto).fill == "#F8D558")
     }
 
-    /// In dark mode Arc Search draws a Space's sheet in shades of its colour at fixed perceived
-    /// lightness (OKLCH), the hue the Space's own.
-    @Test func darkModeShadesTheSpacesColour() throws {
-        let cream = try #require(MobileSpaces.darkSheetStyle(colors: ["#F4F1EA", "#E6DCC8"]))
-        // Arc's, measured in Victor's IMG_1900–1902: #3A341B to #433013, bar #5F4307, name #F8E8A0,
-        // rows #FDF7DF, close disc #756843; folder front #6F5600, back #E9B300, edge #FCEDBC.
-        #expect([cream.top, cream.bottom, cream.bar, cream.title, cream.text, cream.closeDisc] ==
-                ["#39331C", "#422F14", "#5F4307", "#F8E8A0", "#FAF5E4", "#726747"])
-        #expect([cream.folderFront, cream.folderBack, cream.folderEdge] == ["#705700", "#E9B303", "#FDEEBD"])
-        // A muted purple Space gets the same perceived lightness as Arc's blue one (IMG_1904: top
-        // #313044, close disc #64637D, folder front #1F2AFF, rows #F2F3FF) in its own hue.
-        let purple = try #require(MobileSpaces.darkSheetStyle(colors: ["#6F5F7F", "#646172"]))
-        #expect(purple.top == "#3C2D40")
-        #expect(purple.closeDisc == "#71607B")
-        #expect(purple.folderFront == "#8500B7")
-        #expect(purple.text == "#FCF1FF")
-        // A grey Space has no hue to keep: neutral shades, not a made-up colour.
-        let grey = try #require(MobileSpaces.darkSheetStyle(colors: ["#808080"]))
-        #expect(grey.top == "#333333")
-        #expect(MobileSpaces.darkSheetStyle(colors: []) == nil)
+    /// A folder's icon from Change Icon… reaches the phone, inside the folder or in its place, as the Mac draws it
+    /// under its "More folder icons" (#1446).
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1446"))
+    func folderRowsCarryTheMacsIcon() throws {
+        var document = SidebarDocument.fresh()
+        let space = document.spaces[0]
+        var star = SidebarItem.folder("Star", parent: space.pinnedContainerID)
+        star.folderSymbol = .star
+        var gem = SidebarItem.folder("Gem", parent: space.pinnedContainerID)
+        gem.folderEmoji = "💎"
+        gem.folderIconReplaces = true
+        var plain = SidebarItem.folder("Plain", parent: space.pinnedContainerID)
+        plain.folderIcon = .white
+        var code = SidebarItem.folder("Code", parent: space.pinnedContainerID)
+        code.folderSystemSymbol = "chevron.left.forwardslash.chevron.right"
+        document.items += [star, gem, plain, code]
+        if let i = document.items.firstIndex(where: { $0.id == space.pinnedContainerID }) {
+            document.items[i].children = [star.id, gem.id, plain.id, code.id]
+        }
+        func looks(_ more: Bool) throws -> [String: MobileSpaces.FolderLook] {
+            let rows = try #require(MobileSpaces.spaces(in: document, moreFolderIcons: more).first).rows
+            return Dictionary(uniqueKeysWithValues: rows.compactMap { row in row.folder.map { (row.title, $0) } })
+        }
+        let on = try looks(true)
+        #expect(on["Star"] == .init(icon: .init(pick: .arc(.star), replacesFolder: false), style: nil))
+        #expect(on["Gem"] == .init(icon: .init(pick: .emoji("💎"), replacesFolder: true), style: nil))
+        #expect(on["Plain"] == .init(icon: .init(pick: nil, replacesFolder: false), style: .white))
+        #expect(on["Code"]?.icon.pick == .system("chevron.left.forwardslash.chevron.right"))
+        // With the Mac's switch off an emoji isn't drawn there, and an icon sits inside the folder.
+        let off = try looks(false)
+        #expect(off["Gem"]?.icon == .init(pick: nil, replacesFolder: false))
+        #expect(off["Star"]?.icon.pick == .arc(.star))
+        #expect(MobileSpaces.spaces(in: document).first?.theme == space.theme)
+    }
+
+    /// A live folder carries its plugin, whose icon the Mac prints on the folder (GitHub's mark on Pull Requests):
+    /// the phone drew a plain folder. A folder from before plugins finds the bundled one that took over its source.
+    @Test func liveFolderRowsCarryTheirPlugin() throws {
+        var document = SidebarDocument.fresh()
+        let space = document.spaces[0]
+        var pulls = SidebarItem.folder("Pull Requests", parent: space.pinnedContainerID)
+        var live = LiveFolderData()
+        live.source = .plugin
+        live.plugin = LiveFolderPluginConfiguration(id: "cra.github", settings: [:], filters: [], sessionOrigins: [])
+        pulls.liveFolder = live
+        var legacy = SidebarItem.folder("Merge Requests", parent: space.pinnedContainerID)
+        legacy.liveFolder = LiveFolderData()
+        legacy.liveFolder?.source = .gitlab
+        let plain = SidebarItem.folder("Plain", parent: space.pinnedContainerID)
+        document.items += [pulls, legacy, plain]
+        if let i = document.items.firstIndex(where: { $0.id == space.pinnedContainerID }) {
+            document.items[i].children = [pulls.id, legacy.id, plain.id]
+        }
+        let rows = try #require(MobileSpaces.spaces(in: document).first).rows
+        let plugins = Dictionary(uniqueKeysWithValues: rows.compactMap { row in row.folder.map { (row.title, $0.livePlugin) } })
+        #expect(plugins["Pull Requests"] == "cra.github")
+        #expect(plugins["Merge Requests"] == "cra.gitlab")
+        #expect(plugins["Plain"] == .some(nil))
+    }
+
+    /// A Space whose icon is a picture brings it to the phone's Space bar, which showed "•" for it.
+    @Test func spacePictureIconReachesThePhone() throws {
+        var document = SidebarDocument.fresh()
+        let png = Data([0x89, 0x50, 0x4E, 0x47])
+        document.spaces[0].emoji = ""
+        document.spaces[0].iconImage = png
+        document.spaces[0].iconImageTinted = true
+        let view = try #require(MobileSpaces.spaces(in: document).first)
+        #expect(view.iconImage == png)
+        #expect(view.iconImageTinted)
+        // Through the synced file too, as the phone reads it.
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let read = try #require(MobileSpaces.document(from: encoder.encode(document)))
+        #expect(MobileSpaces.spaces(in: read).first?.iconImage == png)
+    }
+
+    /// The Mac's "More folder icons" from its synced settings.json; while that file isn't on the phone, the
+    /// sidebar's own picks show (only a Mac with the switch on writes an emoji or Replace Folder).
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1446"))
+    func theMacsMoreFolderIconsSwitchIsRead() {
+        #expect(MobileSpaces.macMoreFolderIcons(settings: Data(#"{"moreFolderIcons":true,"other":1}"#.utf8)))
+        #expect(!MobileSpaces.macMoreFolderIcons(settings: Data(#"{"moreFolderIcons":false}"#.utf8)))
+        #expect(!MobileSpaces.macMoreFolderIcons(settings: Data("{}".utf8)), "a Mac that never turned it on")
+        #expect(MobileSpaces.macMoreFolderIcons(settings: nil))
+        #expect(MobileSpaces.macMoreFolderIcons(settings: Data("not json".utf8)))
+    }
+
+    /// Arc's 24 folder glyphs are characters of the Ionicons font both apps carry.
+    @Test func everyArcFolderGlyphHasItsIonicon() {
+        let characters = FolderSymbol.allCases.map(\.ionicon)
+        #expect(Set(characters).count == FolderSymbol.allCases.count)
+        #expect(FolderSymbol.star.ionicon == "\u{f53b}")
+    }
+
+    /// In dark mode the sheet is the Mac's sidebar as macOS Dark shows it, over a black window behind, not Arc Search's
+    /// shades of the theme's most colourful colour at one fixed lightness: a many-coloured theme changed hue, a muted
+    /// one got a vivid folder and the gradient's other colours were lost (#1446, Brady's Personal Space, 11 Dec).
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1446"))
+    func darkSheetIsTheMacsSidebarColour() {
+        // An opaque dark theme at full intensity is its own colours, as on the Mac: the top its first colour, the
+        // bottom on its way to the second (Arc Search's shades made the top #2B3036 and the bottom #362E2D).
+        let inkTheme = SpaceTheme(colors: ["#1C242B", "#3A3660"], intensity: 1, noise: 0, appearance: "dark")
+        let ink = MobileSpaces.darkSheetStyle(theme: inkTheme)
+        #expect(ink.top == "#1C242B")
+        #expect(Self.distance(ink.bottom, "#3A3660") < Self.distance(ink.top, "#3A3660"))
+        // A one-colour navy on Dark: what Arc's sidebar read over a black window on macOS Dark (42/60/86, 28 Nov 2026).
+        var navy = SpaceTheme(colors: ["#26456B"], intensity: 1, noise: 0, appearance: "dark")
+        navy.solid = true
+        #expect(Self.distance(MobileSpaces.darkSheetStyle(theme: navy).top, "#2A3C56") <= 6)
+        // A muted theme stays muted: its folder isn't the vivid #8500B7 Arc Search's shades gave it.
+        let muted = MobileSpaces.darkSheetStyle(theme: SpaceTheme(colors: ["#6F5F7F", "#646172"], intensity: 1, noise: 0, appearance: "dark"))
+        #expect(muted.top == "#6F5F7F")
+        #expect(Self.saturation(muted.folderFront) <= Self.saturation("#6F5F7F") + 0.05)
+        // Three colours: the top is the first one's, not the most colourful one's (the orange).
+        let sunset = MobileSpaces.darkSheetStyle(theme: SpaceTheme(colors: ["#3B1F5C", "#C2410C", "#F59E0B"], intensity: 1, noise: 0, appearance: "dark"))
+        #expect(sunset.top == "#3B1F5C")
+        // Lower intensity pulls an opaque dark theme toward black, as the Mac's sidebar does.
+        #expect(MobileSpaces.darkSheetStyle(theme: SpaceTheme(colors: ["#3A3660"], intensity: 0.5, noise: 0, appearance: "dark")).top == "#302D4F")
+        // Auto shows its dark half, as macOS Dark does.
+        let auto = SpaceTheme(light: SpaceTheme(colors: ["#F8D558"], intensity: 1, noise: 0, appearance: "light"),
+                              dark: SpaceTheme(colors: ["#010220"], intensity: 1, noise: 0, appearance: "dark"))
+        #expect(MobileSpaces.darkSheetStyle(theme: auto).top == "#010220")
+        // A Light theme stays light on macOS Dark, with the Mac's ink and folder tones on it.
+        let parchment = MobileSpaces.darkSheetStyle(theme: SpaceTheme(colors: ["#F4F1EA", "#E6DCC8"], intensity: 1, noise: 0, appearance: "light"))
+        #expect(parchment.top == "#F4F1EA")
+        #expect(!parchment.lightText)
+        #expect(parchment.text == SpaceTheme.ink("#F4F1EA").hex)
+        #expect(parchment.folderFront == FolderTones(themeColor: "#F4F1EA", dark: false).front.hex)
+        // Whatever the theme, the name and rows read on the sheet: a dark theme's white text, a light one's ink, and the
+        // other one where the Mac's own pick wouldn't read (a pale grey saved as Dark).
+        var lilac = SpaceTheme(colors: ["#C7CAFF", "#FFE5E5"], intensity: 0.25, noise: 0, appearance: "light")
+        lilac.vibrant = true
+        for theme in [inkTheme, navy, lilac, SpaceTheme(colors: ["#E0E0E0"], intensity: 1, noise: 0, appearance: "dark"),
+                      SpaceTheme(colors: ["#E5383B"], intensity: 0.9, noise: 0, appearance: "light")] {
+            let style = MobileSpaces.darkSheetStyle(theme: theme)
+            #expect(Self.contrast(style.text, style.top) >= 4.5, "\(theme.colors)")
+            #expect(Self.contrast(style.text, style.bottom) >= 4.5, "\(theme.colors)")
+        }
+    }
+
+    private static func rgb(_ hex: String) -> RGB {
+        let c = HexColor.components(hex) ?? (0, 0, 0)
+        return RGB(c.r, c.g, c.b)
+    }
+
+    /// The largest channel difference, in 1/255.
+    private static func distance(_ a: String, _ b: String) -> Double {
+        let (x, y) = (rgb(a), rgb(b))
+        return max(abs(x.r - y.r), abs(x.g - y.g), abs(x.b - y.b)) * 255
+    }
+
+    /// WCAG 2 contrast ratio, 1 to 21.
+    private static func contrast(_ a: String, _ b: String) -> Double {
+        func lum(_ c: RGB) -> Double {
+            func lin(_ v: Double) -> Double { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+            return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+        }
+        let (x, y) = (lum(rgb(a)), lum(rgb(b)))
+        return (max(x, y) + 0.05) / (min(x, y) + 0.05)
+    }
+
+    private static func saturation(_ hex: String) -> Double {
+        let c = rgb(hex)
+        return SpaceTheme.hsb(c.r, c.g, c.b).s
     }
 }
 
@@ -2907,7 +3398,7 @@ struct MobileSyncIntroTests {
             let body = MobileSyncIntro.haveMacBody(iCloud: iCloud)
             #expect(body.contains("first tab"))
             #expect(body.contains(SettingsTab.syncSwitch))
-            #expect(!body.contains(SettingsTab.general.title))
+            #expect(!body.contains("General"), "Settings has no General tab since Pacct's layout (11 Dec 2026)")
         }
     }
 
@@ -2943,6 +3434,79 @@ struct MobileAITests {
 /// Under Arc Search's empty search field (#591): the Mac's pinned tabs, then the phone's recently closed ones,
 /// never its open tabs (jefvel's look at Arc Search, PR #910).
 struct MobileRecentTabsTests {
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1325")) func anotherPortIsAnotherPage() {
+        #expect(MobileRecentTabs.rows(open: [Self.tab("http://localhost:3000/", "A", 9)],
+                                      archived: [Self.tab("http://localhost:5173/", "B", 5)], mac: nil, limit: 10).map(\.title) == ["B"])
+        #expect(MobileRecentTabs.rows(open: [Self.tab("https://example.com/", "A", 9)],
+                                      archived: [Self.tab("https://example.com:8443/", "B", 5)], mac: nil, limit: 10).map(\.title) == ["B"])
+        #expect(MobileRecentTabs.rows(open: [], archived: [Self.tab("http://localhost:3000/", "A", 9),
+                                                         Self.tab("http://localhost:5173/", "B", 5)], mac: nil, limit: 10).map(\.title) == ["A", "B"])
+        #expect(MobileRecentTabs.rows(open: [Self.tab("https://www.EXAMPLE.com:443/", "A", 9)],
+                                      archived: [Self.tab("http://example.com:80", "B", 5),
+                                                 Self.tab("https://example.com/#x", "C", 4)], mac: nil, limit: 10).isEmpty)
+    }
+
+    /// A row swiped away under the empty field (Remove, as Arc Search's links there could be swiped away, #1407) leaves
+    /// the list and the next one fills its place. The same page under another scheme, "www." or fragment goes with it.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1407")) func aSwipedAwayRowLeavesTheList() {
+        let document = Self.sidebar(pinned: [Self.mac("https://pin.example", "Pin", 8)])
+        let archived = [Self.tab("https://a.example", "A", 6), Self.tab("https://b.example", "B", 5)]
+        let before = MobileRecentTabs.rows(open: [], archived: archived, mac: document, limit: 2)
+        #expect(before.map(\.title) == ["Pin", "A"])
+        var dismissed = MobileRecentTabs.dismissing(before[0], at: Date(timeIntervalSince1970: 10), from: [:])
+        #expect(MobileRecentTabs.rows(open: [], archived: archived, mac: document, dismissed: dismissed, limit: 2).map(\.title) == ["A", "B"])
+        dismissed = MobileRecentTabs.dismissing(before[1], at: Date(timeIntervalSince1970: 11), from: dismissed)
+        #expect(MobileRecentTabs.rows(open: [], archived: archived, mac: document, dismissed: dismissed, limit: 2).map(\.title) == ["B"])
+        let sameA = [Self.tab("http://www.a.example/#top", "A again", 6)]
+        #expect(MobileRecentTabs.rows(open: [], archived: sameA, mac: nil, dismissed: dismissed, limit: 4).isEmpty)
+    }
+
+    /// A page swiped away comes back once it is used again: a Mac pinned tab picked on the Mac after the swipe, a phone
+    /// tab closed again after it. One never used since stays away, a never-used Mac pin included.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1407")) func aSwipedAwayPageComesBackWhenUsedAgain() {
+        let swiped = Date(timeIntervalSince1970: 100)
+        let dismissed = ["https://pin.example": swiped, "https://never.example": swiped, "https://closed.example": swiped]
+            .reduce(into: [String: Date]()) { $0[MobileSuggestions.pageKey($1.key)] = $1.value }
+        let stale = Self.sidebar(pinned: [Self.mac("https://pin.example", "Pin", 50), Self.mac("https://never.example", "Never", nil)])
+        #expect(MobileRecentTabs.rows(open: [], archived: [Self.tab("https://closed.example", "Closed", 90)], mac: stale,
+                                      dismissed: dismissed, limit: 4).isEmpty)
+        let used = Self.sidebar(pinned: [Self.mac("https://pin.example", "Pin", 150), Self.mac("https://never.example", "Never", nil)])
+        #expect(MobileRecentTabs.rows(open: [], archived: [Self.tab("https://closed.example", "Closed", 120)], mac: used,
+                                      dismissed: dismissed, limit: 4).map(\.title) == ["Pin", "Closed"])
+    }
+
+    /// What was swiped away is kept for the newest `maxDismissed` pages only, so the list can't grow without end.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1407")) func onlyTheNewestSwipesAreKept() {
+        var dismissed: [String: Date] = [:]
+        for i in 0..<(MobileRecentTabs.maxDismissed + 5) {
+            let row = MobileRecentTabs.Row(title: "\(i)", url: "https://p\(i).example", source: .mac, lastUsed: nil)
+            dismissed = MobileRecentTabs.dismissing(row, at: Date(timeIntervalSince1970: Double(i)), from: dismissed)
+        }
+        #expect(dismissed.count == MobileRecentTabs.maxDismissed)
+        #expect(dismissed[MobileSuggestions.pageKey("https://p0.example")] == nil)
+        #expect(dismissed[MobileSuggestions.pageKey("https://p\(MobileRecentTabs.maxDismissed + 4).example")] != nil)
+    }
+
+    /// The swiped-away pages are kept in settings.json; a file from before #1407 has none.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1407")) func swipedAwayPagesAreSavedWithTheSettings() throws {
+        var settings = MobileSettings()
+        settings.dismissedRecentTabs = ["https://a.example/": Date(timeIntervalSince1970: 1_000)]
+        let decoded = try JSONDecoder().decode(MobileSettings.self, from: JSONEncoder().encode(settings))
+        #expect(decoded.dismissedRecentTabs == settings.dismissedRecentTabs)
+        let old = try JSONDecoder().decode(MobileSettings.self, from: Data(#"{"hasSearched":true}"#.utf8))
+        #expect(old.dismissedRecentTabs.isEmpty && old.hasSearched)
+    }
+
+    /// Clear History forgets the swiped-away pages too: they are pages visited.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1407")) func clearHistoryForgetsTheSwipedAwayPages() {
+        var settings = MobileSettings()
+        settings.hasSearched = true
+        settings.dismissedRecentTabs = ["https://a.example/": Date(timeIntervalSince1970: 1_000)]
+        settings.forgetHistory()
+        #expect(settings.dismissedRecentTabs.isEmpty)
+        #expect(settings.hasSearched, "only history goes")
+    }
+
     static func mac(_ url: String, _ title: String, _ date: Double?) -> SidebarItem {
         var item = SidebarItem.tab(url, title: title, parent: nil)
         if case .tab(var tab) = item.data {
@@ -2981,6 +3545,16 @@ struct MobileRecentTabsTests {
         #expect(rows.map(\.title) == ["New pin", "Old pin", "Never used", "Also never", "Closed", "Closed earlier"])
         #expect(rows.prefix(4).allSatisfy { $0.source == .mac })
         #expect(rows[4].source == .closed(archived[1].id))
+    }
+
+    /// A page open only in a private tab doesn't hide the same closed normal tab: a private tab is a world apart, and
+    /// the closed tab would come back from nowhere else; the gap would also hint at what is open in private.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1213")) func aPrivateTabDoesNotHideAClosedTab() {
+        let open = [Self.tab("https://page.example", "Private", 30, incognito: true), Self.tab("https://normal.example", "Normal", 31)]
+        let archived = [Self.tab("https://page.example", "Closed", 6), Self.tab("https://normal.example", "Closed normal", 5)]
+        let rows = MobileRecentTabs.rows(open: open, archived: archived, mac: nil, limit: 10)
+        #expect(rows.map(\.title) == ["Closed"])
+        #expect(rows.first?.source == .closed(archived[0].id))
     }
 
     /// Enough pinned tabs fill the list on their own (Arc Search with five or six of them showed only those).

@@ -3,6 +3,34 @@ import Foundation
 import Testing
 
 struct MCPAgentsTests {
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1361"))
+    func aDamagedAgentKeepsTheOtherAnswers() {
+        let json = #"{"allowsHistory":true,"agents":[{"id":"a|team:X","name":"A","via":"","allowed":true,"decided":"2026-11-21T14:56:36Z"},{"id":"b|team:Y","name":"B","via":"","allowed":false}]}"#
+        let settings = MCPSettings.decode(Data(json.utf8))
+        #expect(settings.agents.map(\.id) == ["a|team:X"])
+        #expect(settings.allowsHistory)
+        #expect(MCPAgents.decision(for: "a|team:X", in: settings.agents) == true)
+    }
+
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1361"))
+    func aDroppedRefusalIsAskedAgain() {
+        let good = #"{"id":"a|team:X","name":"A","via":"","allowed":true,"decided":"2026-11-21T14:56:36Z"}"#
+        let bad = #"{"id":"b|team:Y","name":"B","via":"","allowed":false}"#
+        let settings = MCPSettings.decode(Data("{\"approvesAgents\":true,\"agents\":[\(good),\(bad)]}".utf8))
+        #expect(settings.agents.map(\.id) == ["a|team:X"])
+        #expect(!settings.approvesAgents)
+        #expect(MCPAgents.access(for: "b|team:Y", in: settings.agents, approvesAgents: settings.approvesAgents) == .ask)
+        let control = MCPSettings.decode(Data("{\"approvesAgents\":true,\"agents\":[\(good)]}".utf8))
+        #expect(control.approvesAgents)
+        for value in ["{}", "null", "1", #""wrong""#] {
+            let damaged = MCPSettings.decode(Data("{\"approvesAgents\":true,\"agents\":\(value)}".utf8))
+            #expect(!damaged.approvesAgents && damaged.agents.isEmpty)
+        }
+        let wrongType = MCPSettings.decode(Data("{\"approvesAgents\":true,\"agents\":[\(good),1,\(good)]}".utf8))
+        #expect(wrongType.agents.map(\.id) == ["a|team:X", "a|team:X"])
+        #expect(!wrongType.approvesAgents)
+    }
+
     @Test func oneIdentityPerClientAndLauncher() {
         let team = MCPAgents.identity(clientName: "Claude-Code", signer: "team:Q6L2SF6YDW")
         #expect(team == MCPAgents.identity(clientName: "claude-code", signer: "team:Q6L2SF6YDW"))
@@ -29,6 +57,25 @@ struct MCPAgentsTests {
         #expect(MCPAgents.displayName(String(repeating: "x", count: 200)).count == 60)
     }
 
+    /// Settings ▸ AI ▸ Agents' status card showed "Claude Code" three times (one per launcher: Terminal, VS Code, node) and
+    /// squeezed the pills until their names broke over two lines (Victor, 7 Dec).
+    @Test func theStatusCardNamesEachAllowedAgentOnceNewestFirst() {
+        func agent(_ id: String, _ name: String, _ minutes: Double, _ allowed: Bool = true) -> MCPAgent {
+            MCPAgent(id: id, name: name, via: "", allowed: allowed, decided: Date(timeIntervalSince1970: minutes * 60))
+        }
+        let agents = [agent("claude-code|team:A", "Claude Code", 1), agent("claude-code|path:/node", "Claude Code", 5),
+                      agent("cramcp|path:/x", "cramcp-script", 3), agent("claude-code|path:/bun", "claude code", 4),
+                      agent("cursor|team:C", "Cursor", 9, false)]
+        let card = MCPAgents.cardNames(agents)
+        #expect(card.names == ["Claude Code", "cramcp-script"])
+        #expect(card.more == 0)
+        let many = (1...7).map { agent("a\($0)|path:/\($0)", "Agent \($0)", Double($0)) }
+        let capped = MCPAgents.cardNames(many, limit: 4)
+        #expect(capped.names == ["Agent 7", "Agent 6", "Agent 5", "Agent 4"])
+        #expect(capped.more == 3)
+        #expect(MCPAgents.cardNames([]).names.isEmpty)
+    }
+
     @Test func settingsFileRoundTripsAndDefaultsToNothingAllowed() {
         #expect(MCPSettings.decode(nil) == MCPSettings())
         #expect(MCPSettings.decode(Data("not json".utf8)).agents.isEmpty)
@@ -36,6 +83,42 @@ struct MCPAgentsTests {
         let date = Date(timeIntervalSince1970: 1_800_000_000)
         let settings = MCPSettings(allowsScripts: true, agents: [MCPAgent(id: "a|team:T", name: "A", via: "", allowed: true, decided: date)])
         #expect(MCPSettings.decode(settings.encoded()) == settings)
+    }
+
+    /// One damaged value in mcp.json threw the whole file away, so limited profiles came back as All profiles, the
+    /// switches went off and every remembered agent was forgotten. Each value now falls back alone (#1361).
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1361"))
+    func oneDamagedValueKeepsTheRestOfMCPJSON() {
+        let damaged = [
+            #"{"profiles":["default"],"allowsScripts":"yes"}"#,
+            #"{"profiles":["default"],"approvesAgents":1}"#,
+            #"{"profiles":["default"],"agents":{}}"#,
+            #"{"profiles":["default"],"agents":[{"id":"a|team:X","name":"A","via":"","allowed":true}]}"#,
+        ]
+        for json in damaged {
+            #expect(MCPSettings.decode(Data(json.utf8)).profileAccess.allowed == ["default"], "\(json)")
+        }
+        // A bad switch reads as off; the others keep their answers.
+        let switches = MCPSettings.decode(Data(#"{"allowsScripts":"yes","allowsHistory":true,"approvesAgents":true}"#.utf8))
+        #expect(!switches.allowsScripts && switches.allowsHistory && switches.approvesAgents)
+    }
+
+    /// A damaged agent entry is dropped, and the others kept. "Approve local agents without asking" then goes off: the
+    /// dropped entry may have been a refusal, which approving unknown agents would quietly undo (#1361).
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1361"))
+    func aDamagedAgentIsAskedAgain() {
+        let json = #"{"approvesAgents":true,"agents":[{"id":"a|team:A","name":"A","via":"","allowed":true,"decided":"2026-12-01T10:00:00Z"},"#
+            + #"{"id":"b|team:B","name":"B","via":"","allowed":false}]}"#
+        let loaded = MCPSettings.decode(Data(json.utf8))
+        #expect(loaded.agents.map(\.id) == ["a|team:A"])
+        #expect(!loaded.approvesAgents)
+        #expect(MCPAgents.access(for: "b|team:B", in: loaded.agents, approvesAgents: loaded.approvesAgents) == .ask)
+        // A list that isn't one, or null where Cra always writes a list, is damage too.
+        #expect(!MCPSettings.decode(Data(#"{"approvesAgents":true,"agents":null}"#.utf8)).approvesAgents)
+        #expect(!MCPSettings.decode(Data(#"{"approvesAgents":true,"agents":{}}"#.utf8)).approvesAgents)
+        // Undamaged, the switch stays: with an empty list, or none (a file from before agents were listed).
+        #expect(MCPSettings.decode(Data(#"{"approvesAgents":true,"agents":[]}"#.utf8)).approvesAgents)
+        #expect(MCPSettings.decode(Data(#"{"approvesAgents":true}"#.utf8)).approvesAgents)
     }
 
     @Test(.bug("https://github.com/VictorKildahl/cra/discussions/862"))
@@ -81,6 +164,30 @@ struct MCPAgentsTests {
         #expect(MCPAgents.access(for: unknownID, in: agents, approvesAgents: true) == .allow)
         let afterForget = agents.filter { $0.id != refusedID }
         #expect(MCPAgents.access(for: refusedID, in: afterForget, approvesAgents: true) == .allow)
+    }
+
+    @Test func unknownSignerIsAlwaysRefusedEvenWithAutoApproveOrSavedAllow() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let unknownID = MCPAgents.identity(clientName: "mystery", signer: "unknown")
+        let malformedID = "malformed-without-signer"
+        let saved = [
+            MCPAgent(id: unknownID, name: "mystery", via: "", allowed: true, decided: now),
+            MCPAgent(id: malformedID, name: "malformed", via: "", allowed: true, decided: now),
+        ]
+        for id in [unknownID, malformedID] {
+            #expect(MCPAgents.signer(for: id) == .unknown)
+            #expect(MCPAgents.access(for: id, in: [], approvesAgents: false) == .deny)
+            #expect(MCPAgents.access(for: id, in: [], approvesAgents: true) == .deny)
+            #expect(MCPAgents.access(for: id, in: saved, approvesAgents: false) == .deny)
+            #expect(MCPAgents.access(for: id, in: saved, approvesAgents: true) == .deny)
+        }
+        // Normal team: and path: agents keep exact existing behavior.
+        let teamID = MCPAgents.identity(clientName: "claude-code", signer: "team:TEAM1")
+        let pathID = MCPAgents.identity(clientName: "python-cli", signer: "path:/usr/local/bin/python3")
+        #expect(MCPAgents.access(for: teamID, in: [], approvesAgents: false) == .ask)
+        #expect(MCPAgents.access(for: teamID, in: [], approvesAgents: true) == .allow)
+        #expect(MCPAgents.access(for: pathID, in: [], approvesAgents: false) == .ask)
+        #expect(MCPAgents.access(for: pathID, in: [], approvesAgents: true) == .allow)
     }
 
     @Test func theGlowSwitchIsOffUntilTurnedOnAndKeptInMCPJSON() throws {
@@ -178,7 +285,7 @@ struct MCPAgentsTests {
             signingID: "com.example.ignored",
             homeDirectory: "/Users/alex"
         )
-        #expect(withPath == "While it runs, it can open tabs, read your pages and act in them, signed in as you. It's asking from Terminal. Started by ~/.local/bin/python3. You can take this back in Settings ▸ Agents.")
+        #expect(withPath == "While it runs, it can open tabs, read your pages and act in them, signed in as you. It's asking from Terminal. Started by ~/.local/bin/python3. You can take this back in Settings ▸ AI ▸ Agents.")
 
         let withSigningID = MCPAgents.approvalMessage(
             via: "",
@@ -186,7 +293,7 @@ struct MCPAgentsTests {
             signingID: "com.example.tool",
             homeDirectory: "/Users/alex"
         )
-        #expect(withSigningID == "While it runs, it can open tabs, read your pages and act in them, signed in as you. Signed as com.example.tool. You can take this back in Settings ▸ Agents.")
+        #expect(withSigningID == "While it runs, it can open tabs, read your pages and act in them, signed in as you. Signed as com.example.tool. You can take this back in Settings ▸ AI ▸ Agents.")
 
         let withDashOnly = MCPAgents.approvalMessage(
             via: "Cursor",
@@ -194,7 +301,7 @@ struct MCPAgentsTests {
             signingID: "-",
             homeDirectory: "/Users/alex"
         )
-        #expect(withDashOnly == "While it runs, it can open tabs, read your pages and act in them, signed in as you. It's asking from Cursor. You can take this back in Settings ▸ Agents.")
+        #expect(withDashOnly == "While it runs, it can open tabs, read your pages and act in them, signed in as you. It's asking from Cursor. You can take this back in Settings ▸ AI ▸ Agents.")
     }
 
     @Test func settingsWriterFlushesPendingWriteBeforeReturning() throws {
@@ -235,5 +342,31 @@ struct MCPAgentsTests {
 
         let saved = MCPSettings.decode(try Data(contentsOf: file))
         #expect(saved == latest)
+    }
+
+    /// Discussion #1123's marks, each a setting in Settings ▸ AI ▸ Agents (Victor, 3 Dec 2026): off in a new profile and in an
+    /// mcp.json from before them, so Cra is as it was; turned on, kept; a value that isn't one is off.
+    @Test(.bug("https://github.com/VictorKildahl/cra/discussions/1123"))
+    func theAgentMarksAreOffUntilTurnedOnAndKeptInMCPJSON() throws {
+        for settings in [MCPSettings(), MCPSettings.decode(nil),
+                         MCPSettings.decode(Data(#"{"agents":[],"allowsHistory":true,"pageGlow":true}"#.utf8))] {
+            #expect(!settings.pillPerPage && !settings.agentCard && settings.sidebarMark == .none)
+        }
+        let on = MCPSettings(pageGlow: true, pillPerPage: true, agentCard: true, sidebarMark: .tint)
+        #expect(MCPSettings.decode(on.encoded()) == on)
+        let object = try #require(try JSONSerialization.jsonObject(with: on.encoded()) as? [String: Any])
+        #expect(object["pillPerPage"] as? Bool == true && object["agentCard"] as? Bool == true && object["sidebarMark"] as? String == "tint")
+        for mark in MCPAgentPresence.SidebarMark.allCases {
+            #expect(MCPSettings.decode(MCPSettings(sidebarMark: mark).encoded()).sidebarMark == mark)
+        }
+        let odd = MCPSettings.decode(Data(#"{"allowsHistory":true,"pillPerPage":"yes","agentCard":1,"sidebarMark":"sparkles"}"#.utf8))
+        #expect(odd.allowsHistory && !odd.pillPerPage && !odd.agentCard && odd.sidebarMark == .none)
+    }
+
+    @Test func pageMockFollowsAllowsScriptsInDisabledTools() {
+        #expect(MCPSettings(allowsScripts: false, allowsHistory: false).disabledTools == ["page_evaluate", "page_mock", "browser_headers", "history_search"])
+        #expect(MCPSettings(allowsScripts: false, allowsHistory: true).disabledTools == ["page_evaluate", "page_mock", "browser_headers"])
+        #expect(MCPSettings(allowsScripts: true, allowsHistory: false).disabledTools == ["history_search"])
+        #expect(MCPSettings(allowsScripts: true, allowsHistory: true).disabledTools.isEmpty)
     }
 }

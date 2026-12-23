@@ -40,15 +40,15 @@ struct SpaceColorPresetsTests {
     }
 
     /// A new space starts on one colour (#170) on Auto, so it follows macOS like every Auto space
-    /// (#155): the colour, flat, while macOS is light (a pastel of it when it reads dark), and the colour
-    /// itself over the dark material while macOS is dark, as Arc keeps it (#677).
+    /// (#155): the colour itself, flat, over the light material while macOS is light and over the dark
+    /// material while macOS is dark, as Arc keeps it (#677; a pastel of it when it read dark, before).
     @Test(.bug("https://github.com/VictorKildahl/cra/issues/155"), arguments: 0..<9)
     func newSpaceIsOneColourOnAuto(index: Int) {
         let hex = SpaceColorPresets.brand[index]
         let theme = SpaceColorPresets.newSpaceTheme(index: index)
         #expect(theme.key == [hex] && theme.appearance == "auto" && theme.dark != nil)
         let light = theme.resolved(systemDark: false), dark = theme.resolved(systemDark: true)
-        #expect(light.solid && light.colors.count == 2 && light.colors[0] == light.colors[1] && !light.isDark)
+        #expect(light.colors == [hex.uppercased(), hex.uppercased()] && light.solid && light.usesLightMaterial(systemDark: false))
         #expect(dark.colors == [hex.uppercased(), hex.uppercased()] && dark.solid && !dark.usesLightMaterial(systemDark: true))
     }
 
@@ -148,8 +148,10 @@ struct SpaceColorPresetsTests {
         #expect(SpaceColorWheel.removing(from: one, wheel: .complimentary).isEmpty)
     }
 
-    /// Dragging any handle turns the set on its wheel: the others keep their turn from the first.
-    @Test(.bug("https://github.com/VictorKildahl/cra/issues/632"), arguments: SpaceColorWheel.Wheel.allCases, 2...3)
+    /// Dragging any handle turns the set on its wheel: the others keep their turn from the first. Arc keeps a theme as
+    /// its first colour, how many and the wheel, so no colour moves on its own there either (#1852).
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/632"), .bug("https://github.com/VictorKildahl/cra/issues/1852"),
+          arguments: SpaceColorWheel.Wheel.allCases, 2...3)
     func dragKeepsTheWheel(wheel: SpaceColorWheel.Wheel, count: Int) {
         let turns = SpaceColorWheel.offsets(wheel, count: count)
         let key = SpaceColorWheel.placed(Array(repeating: "#6CBAD9", count: count), handle: count - 1, hue: 100, saturation: 0.3, wheel: wheel)
@@ -294,5 +296,70 @@ struct SpaceColorPresetsTests {
         #expect(SpaceColorWheel.hex(hue: w.hue, saturation: w.saturation, brightness: w.brightness) == hex)
         let p = SpaceColorWheel.padHSB(hex)
         #expect(SpaceColorWheel.padHex(hue: p.hue, saturation: p.saturation, brightness: p.brightness) == hex)
+    }
+
+    /// Drag a colour through the pad's middle: its knob stays under the pointer and its brightness
+    /// stays put (#1196). Near the centre a full Display P3 colour is past sRGB, so the saved hex
+    /// comes back clipped: Arc's green at 120° read back as 106° and 54 pt out. The knob was drawn
+    /// from that hex, so it stopped short of the pointer (the reporter's "resistance in the middle")
+    /// and hopped between the few hues the clipped colours read back as; each frame also re-read the
+    /// brightness from the clipped hex, so a long drag crept brighter.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1196"), arguments: [0.0, 60, 120, 180, 240, 300])
+    func theKnobStaysUnderThePointerThroughTheMiddle(heading: Double) {
+        var key = ["#34E895"], held: SpaceColorWheel.Place? = nil
+        let brightness = SpaceColorWheel.padHSB(key[0]).brightness
+        // A straight line 120 pt long through the centre, passing it 3 pt to one side.
+        let a = heading * .pi / 180
+        for step in 0...60 {
+            let t = Double(step) * 2 - 60
+            let x = t * cos(a) - 3 * sin(a), y = t * sin(a) + 3 * cos(a)
+            let hue = atan2(y, x) * 180 / .pi, distance = hypot(x, y)
+            (key, held) = SpaceColorWheel.dragged(key, handle: 0, hue: hue,
+                                                  saturation: SpaceColorWheel.padSaturation(distance: distance),
+                                                  wheel: .complimentary, held: held)
+            let knob = SpaceColorWheel.knobs(key, wheel: .complimentary, held: held)[0]
+            #expect(abs(knob.distance - distance) < 0.5, "\(heading)° step \(step): knob \(knob.distance) pt, pointer \(distance) pt")
+            #expect(Self.turn(from: hue, to: knob.hue, is: 0, within: 0.5), "\(heading)° step \(step): knob \(knob.hue)°, pointer \(hue)°")
+            #expect(abs((held?.brightness ?? 0) - brightness) < 1e-9)
+            // What's saved is still Arc's colour, clipped to sRGB as #632's sets were.
+            #expect(key == [SpaceColorWheel.padHex(hue: hue, saturation: SpaceColorWheel.padSaturation(distance: distance), brightness: brightness)])
+        }
+    }
+
+    /// + and − after a drag go on from where the pointer left the colour, and their knobs sit round the
+    /// wheel from it; a swatch starts again from its own colour (#1196).
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1196"))
+    func plusAndMinusGoOnFromTheHeldColour() {
+        let (one, held) = SpaceColorWheel.dragged(["#F25E6B"], handle: 0, hue: 120, saturation: SpaceColorWheel.padSaturation(distance: 4),
+                                                  wheel: .complimentary, held: nil)
+        let (two, wheel) = SpaceColorWheel.adding(to: one, wheel: .complimentary, held: held)
+        let knobs = SpaceColorWheel.knobs(two, wheel: wheel, held: held)
+        #expect(knobs.count == 2)
+        #expect(knobs.allSatisfy { abs($0.distance - 4) < 0.5 })
+        #expect(Self.turn(from: 120, to: knobs[1].hue, is: 180, within: 0.5))
+        #expect(two[1] == SpaceColorWheel.padHex(hue: 300, saturation: held.saturation, brightness: held.brightness))
+        let back = SpaceColorWheel.removing(from: two, wheel: wheel, held: held)
+        #expect(back == one)
+        #expect(abs(SpaceColorWheel.knobs(back, wheel: wheel, held: held)[0].distance - 4) < 0.5)
+        // A swatch pressed after the drag: the hex again, not the old place.
+        let swatch = ["#6CBAD9"]
+        #expect(abs(SpaceColorWheel.knobs(swatch, wheel: .complimentary, held: held)[0].distance - SpaceColorWheel.padDistance("#6CBAD9")) < 1e-9)
+    }
+
+    /// Arc's swatches have a faint dark rim and its row slides between pages (giladgd's recording, #2206).
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/2206"))
+    func swatchRowAsArcs() {
+        #expect(SpaceColorPresets.rim == .init(opacity: 0.1, width: 1.5))
+        // Pages sit one page and one gap apart, so the next one slides in behind the last swatch.
+        #expect(SpaceColorPresets.pagePitch == 265.5)
+        #expect(SpaceColorPresets.pageOffset(0) == 0)
+        #expect(SpaceColorPresets.pageOffset(2) == -531)
+        // The measured frames at 48 fps: 11 % after one, 55 % after three, 90 % after six, settled by twelve.
+        let frame = 1.0 / 48
+        #expect(abs(SpaceColorPresets.pageSlideProgress(frame) - 0.11) < 0.06)
+        #expect(abs(SpaceColorPresets.pageSlideProgress(3 * frame) - 0.55) < 0.08)
+        #expect(abs(SpaceColorPresets.pageSlideProgress(6 * frame) - 0.90) < 0.05)
+        #expect(SpaceColorPresets.pageSlideProgress(12 * frame) > 0.99)
+        #expect(SpaceColorPresets.pageSlideProgress(0) == 0)
     }
 }

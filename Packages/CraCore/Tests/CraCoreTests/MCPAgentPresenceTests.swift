@@ -22,6 +22,15 @@ struct MCPAgentPresenceTests {
         #expect(say("tab_open", ["url": "javascript:alert(1)"]) == "Claude Code is opening a page")
         #expect(say("page_history", ["action": "back"]) == "Claude Code is going back")
         #expect(say("page_history", ["action": "reload"]) == "Claude Code is reloading grindnotes.com")
+        #expect(say("page_viewport", ["width": 390]) == "Claude Code is adjusting the viewport on grindnotes.com")
+        #expect(say("page_viewport", ["colorScheme": "dark"], site: nil) == "Claude Code is adjusting the viewport")
+        #expect(say("page_viewport", ["reset": true]) == "Claude Code is resetting the viewport on grindnotes.com")
+        #expect(say("page_viewport", ["reset": true], site: nil) == "Claude Code is resetting the viewport")
+        #expect(say("page_evaluate") == "Claude Code is running a script on grindnotes.com")
+        #expect(say("page_mock", ["action": "set"], site: "localhost") == "Claude Code is mocking requests on localhost")
+        #expect(say("page_mock", ["action": "clear"], site: "localhost") == "Claude Code is clearing mocks on localhost")
+        #expect(say("page_mock", ["action": "list"], site: "localhost") == "Claude Code is checking mocks on localhost")
+        #expect(say("page_mock", ["action": "set"], site: nil) == "Claude Code is mocking requests")
         // Upload paths are the user's files: never in the toast.
         #expect(say("page_upload", ["paths": ["/Users/me/secret.pdf"]]) == "Claude Code is uploading a file to grindnotes.com")
         #expect(say("something_new") == "Claude Code is using Cra")
@@ -85,6 +94,62 @@ struct MCPAgentPresenceTests {
         #expect(MCPAgentPresence.pillWait(shownFor: 0.3) == MCPAgentPresence.pillHold - 0.3)
         #expect(MCPAgentPresence.pillWait(shownFor: 5) == 0)
         #expect(MCPAgentPresence.pillWait(shownFor: -1) == MCPAgentPresence.pillHold)
+        // Words that come within the hold wait, only the latest, and show when it is over.
+        var words = MCPAgentPresence.PillWords("Claude Code is clicking on example.com", at: 10)
+        #expect(words.step("Claude Code is clicking on example.com", at: 10.1) == nil)
+        #expect(words.step("Claude Code is typing on example.com", at: 10.2)! > 0)
+        #expect(words.step("Claude Code is pressing Enter", at: 10.3)! > 0)
+        #expect(words.text == "Claude Code is clicking on example.com")
+        #expect(words.due(at: 10.7) == "Claude Code is pressing Enter")
+        #expect(words.due(at: 10.8) == nil)
+        // After the hold, at once.
+        #expect(words.step("Claude Code is scrolling example.com", at: 12) == 0)
+        #expect(words.text == "Claude Code is scrolling example.com" && words.waiting == nil)
+    }
+
+    @Test(.bug("https://github.com/VictorKildahl/cra/discussions/579"))
+    func wordsWaitingForTheHoldNeverComeOverTheTabTheUserGoesTo() {
+        // The agent clicks in the tab in front and in another tab on the same site: the same words. Then it points in
+        // the tab in front within the hold, and the user goes to the other tab before those words show.
+        var words = MCPAgentPresence.PillWords("Claude Code is clicking on example.com", at: 10)
+        #expect(words.step("Claude Code is moving the pointer on example.com", at: 10.2)! > 0)
+        #expect(words.follow("Claude Code is clicking on example.com", at: 10.4) == false)
+        // The pointer move was in the tab the user left: it never comes over this one.
+        #expect(words.waiting == nil)
+        #expect(words.due(at: 10.7) == nil)
+        #expect(words.text == "Claude Code is clicking on example.com")
+        // Other words show at once, without the hold, and what waited goes too.
+        #expect(words.step("Claude Code is typing on example.com", at: 10.5)! > 0)
+        #expect(words.follow("Claude Code is pressing Enter", at: 10.6) == true)
+        #expect(words.text == "Claude Code is pressing Enter" && words.due(at: 11.4) == nil)
+    }
+
+    @Test(.bug("https://github.com/VictorKildahl/cra/discussions/579"))
+    func theAgentClosesTheTabInFrontThenStepsInTheTabNowInFront() {
+        // Tests/mcp_agent.py: the agent clicked in its tab out of sight, then closed the tab in front, and its tab
+        // came to the front. Its words came at once, 6 ms after "closing a tab": two slides within the hold.
+        let agent = UUID(), user = UUID(), mine = UUID()
+        func at(_ t: TimeInterval) -> Date { Date(timeIntervalSinceReferenceDate: t) }
+        var tabs = MCPAgentPresence.PillTabs<String>()
+        #expect(tabs.step(.init(session: agent, tab: mine, at: at(8), words: "Claude Code is clicking on example.com"),
+                          watched: [user], linger: 10) == .face)
+        var words = MCPAgentPresence.PillWords("Claude Code is clicking on example.com", at: 8)
+        #expect(tabs.step(.init(session: agent, tab: user, at: at(10), words: "Claude Code is closing a tab"),
+                          watched: [user], linger: 10) == .full)
+        #expect(words.step("Claude Code is closing a tab", at: 10) == 0)
+        // The close brought the agent's tab to the front: its words wait for the hold, as a step's do.
+        let front = tabs.follow(shown: [mine], before: [user], watched: [mine], at: at(10.006), linger: 10)
+        #expect(front?.look == .full && front?.newStep?.words == "Claude Code is clicking on example.com")
+        #expect(words.follow("Claude Code is clicking on example.com", at: 10.006, byAgent: true)! > 0)
+        #expect(words.text == "Claude Code is closing a tab")
+        // Its next step there, within the hold: only the latest words show, once the hold is over.
+        #expect(tabs.step(.init(session: agent, tab: mine, at: at(10.1), words: "Claude Code is typing in “Search”"),
+                          watched: [mine], linger: 10) == .full)
+        #expect(words.step("Claude Code is typing in “Search”", at: 10.1)! > 0)
+        #expect(words.due(at: 10.7) == "Claude Code is typing in “Search”")
+        // The user's own switch still shows a tab's words at once, within the hold too.
+        #expect(words.follow("Claude Code is clicking on example.com", at: 10.8, byAgent: false) == 0)
+        #expect(words.text == "Claude Code is clicking on example.com")
     }
 
     @Test(.bug("https://github.com/VictorKildahl/cra/discussions/862"))
@@ -133,6 +198,169 @@ struct MCPAgentPresenceTests {
         // nothing changes, so a pill opened from the face stays open.
         #expect(look([mail], before: [mail], watched: false) == nil)
         #expect(look([agents, mail], before: [mail, agents], watched: true) == nil)
+    }
+
+    /// A window's pill as the app draws it from `PillTabs`: an agent's step 3 s after the one
+    /// before, and the user going to another tab.
+    struct Pill {
+        var tabs = MCPAgentPresence.PillTabs<String>()
+        var look: MCPAgentPresence.PillLook?
+        var words: String?
+        var front: [UUID]
+        var clock = Date(timeIntervalSinceReferenceDate: 0)
+        let linger: TimeInterval = 10
+
+        init(front: UUID) { self.front = [front] }
+
+        /// The step, then the pill's look and words.
+        mutating func step(_ words: String, by session: UUID, in tab: UUID) -> String {
+            clock += 3
+            if let look = tabs.step(.init(session: session, tab: tab, at: clock, words: words), watched: Set(front), linger: linger) {
+                self.look = look
+                self.words = words
+            }
+            return shows
+        }
+
+        /// The user goes to `tab`, then the pill's look and words.
+        mutating func go(to tab: UUID) -> String {
+            let before = front
+            front = [tab]
+            if look != nil, let follow = tabs.follow(shown: front, before: before, watched: Set(front), at: clock, linger: linger) {
+                look = follow.look
+                if let step = follow.newStep { words = step.words }
+            }
+            return shows
+        }
+
+        var shows: String { "\(look.map { $0 == .full ? "full" : "face" } ?? "none"): \(words ?? "")" }
+    }
+
+    @Test(.bug("https://github.com/VictorKildahl/cra/discussions/579"))
+    func aStepInATabOutOfSightLeavesThePillWholeOverTheAgentsTabInFront() {
+        let agent = UUID(), inbox = UUID(), search = UUID()
+        var pill = Pill(front: inbox)
+        // The agent works in two tabs by turns while the user reads the first. The whole pill
+        // stays, with the words of the tab in front; it grew and shrank at each turn.
+        #expect(pill.step("Claude Code is clicking “Inbox”", by: agent, in: inbox) == "full: Claude Code is clicking “Inbox”")
+        #expect(pill.step("Claude Code is typing in “Search”", by: agent, in: search) == "full: Claude Code is clicking “Inbox”")
+        #expect(pill.step("Claude Code is clicking “Compose”", by: agent, in: inbox) == "full: Claude Code is clicking “Compose”")
+        #expect(pill.step("Claude Code is pressing Enter", by: agent, in: search) == "full: Claude Code is clicking “Compose”")
+        #expect(pill.step("Claude Code is clicking “Send”", by: agent, in: inbox) == "full: Claude Code is clicking “Send”")
+        #expect(pill.step("Claude Code is scrolling example.com", by: agent, in: search) == "full: Claude Code is clicking “Send”")
+    }
+
+    @Test(.bug("https://github.com/VictorKildahl/cra/discussions/579"))
+    func theAgentsOtherTabInFrontKeepsThePillWholeToo() {
+        let agent = UUID(), inbox = UUID(), search = UUID()
+        var pill = Pill(front: search)
+        // Its first step is out of sight: the face, as before.
+        #expect(pill.step("Claude Code is clicking “Inbox”", by: agent, in: inbox) == "face: Claude Code is clicking “Inbox”")
+        // From its first step in the tab in front, the whole pill with that tab's words.
+        #expect(pill.step("Claude Code is typing in “Search”", by: agent, in: search) == "full: Claude Code is typing in “Search”")
+        #expect(pill.step("Claude Code is clicking “Compose”", by: agent, in: inbox) == "full: Claude Code is typing in “Search”")
+        #expect(pill.step("Claude Code is pressing Enter", by: agent, in: search) == "full: Claude Code is pressing Enter")
+        #expect(pill.step("Claude Code is clicking “Send”", by: agent, in: inbox) == "full: Claude Code is pressing Enter")
+    }
+
+    @Test(.bug("https://github.com/VictorKildahl/cra/discussions/579"))
+    func onATabNoAgentWorksInThePillIsTheFaceAndAnAgentsTabMakesItWhole() {
+        let agent = UUID(), inbox = UUID(), search = UUID(), news = UUID()
+        var pill = Pill(front: news)
+        // Out of sight: the face, its words those of the latest step, as before.
+        #expect(pill.step("Claude Code is clicking “Inbox”", by: agent, in: inbox) == "face: Claude Code is clicking “Inbox”")
+        #expect(pill.step("Claude Code is typing in “Search”", by: agent, in: search) == "face: Claude Code is typing in “Search”")
+        #expect(pill.step("Claude Code is clicking “Compose”", by: agent, in: inbox) == "face: Claude Code is clicking “Compose”")
+        #expect(pill.step("Claude Code is pressing Enter", by: agent, in: search) == "face: Claude Code is pressing Enter")
+        // To the tab of an earlier step: the whole pill at once, with that tab's words, and the
+        // next step elsewhere changes nothing. The face stayed until the agent's next step there.
+        #expect(pill.go(to: inbox) == "full: Claude Code is clicking “Compose”")
+        #expect(pill.step("Claude Code is scrolling example.com", by: agent, in: search) == "full: Claude Code is clicking “Compose”")
+        // Back to a tab no agent works in: the face.
+        #expect(pill.go(to: news) == "face: Claude Code is clicking “Compose”")
+        #expect(pill.step("Claude Code is clicking “Send”", by: agent, in: inbox) == "face: Claude Code is clicking “Send”")
+    }
+
+    @Test(.bug("https://github.com/VictorKildahl/cra/discussions/579"))
+    func withTwoAgentsThePillIsTheAgentsWhoseTabIsInFront() {
+        let claude = UUID(), codex = UUID(), inbox = UUID(), search = UUID(), news = UUID()
+        var pill = Pill(front: inbox)
+        // Two agents in one window, the user on the first one's tab: its whole pill, its words
+        // and its Take Over at every step. The pill grew, shrank and changed its agent at each turn.
+        #expect(pill.step("Claude Code is clicking “Inbox”", by: claude, in: inbox) == "full: Claude Code is clicking “Inbox”")
+        #expect(pill.step("Codex is typing in “Search”", by: codex, in: search) == "full: Claude Code is clicking “Inbox”")
+        #expect(pill.tabs.shown?.session == claude)
+        #expect(pill.step("Claude Code is clicking “Compose”", by: claude, in: inbox) == "full: Claude Code is clicking “Compose”")
+        #expect(pill.step("Codex is pressing Enter", by: codex, in: search) == "full: Claude Code is clicking “Compose”")
+        #expect(pill.tabs.shown?.session == claude)
+        // To the other agent's tab: its whole pill at once, and Take Over stops that agent.
+        #expect(pill.go(to: search) == "full: Codex is pressing Enter")
+        #expect(pill.tabs.shown?.session == codex)
+        #expect(pill.step("Claude Code is clicking “Send”", by: claude, in: inbox) == "full: Codex is pressing Enter")
+        // Neither agent's tab in front: the face of the latest step's agent, as before.
+        #expect(pill.go(to: news) == "face: Codex is pressing Enter")
+        #expect(pill.step("Claude Code is clicking “Inbox”", by: claude, in: inbox) == "face: Claude Code is clicking “Inbox”")
+        #expect(pill.tabs.shown?.session == claude)
+        #expect(pill.step("Codex is typing in “Search”", by: codex, in: search) == "face: Codex is typing in “Search”")
+        #expect(pill.tabs.shown?.session == codex)
+    }
+
+    @Test(.bug("https://github.com/VictorKildahl/cra/discussions/579"))
+    func aTabIsTheAgentsForTheLingerAfterItsLastStepThere() {
+        let agent = UUID(), inbox = UUID(), search = UUID()
+        var pill = Pill(front: inbox)
+        // One step in the tab in front, then only steps in another tab, 3 s apart: the whole pill
+        // until the step in front is older than the linger (10 s here), then the face, once, as
+        // the tab's row loses its face. The pill shrank at the first step in the other tab.
+        #expect(pill.step("Claude Code is clicking “Inbox”", by: agent, in: inbox) == "full: Claude Code is clicking “Inbox”")
+        #expect(pill.step("Claude Code is typing in “Search”", by: agent, in: search) == "full: Claude Code is clicking “Inbox”")
+        #expect(pill.step("Claude Code is pressing Enter", by: agent, in: search) == "full: Claude Code is clicking “Inbox”")
+        #expect(pill.step("Claude Code is scrolling example.com", by: agent, in: search) == "full: Claude Code is clicking “Inbox”")
+        #expect(pill.step("Claude Code is clicking “Result”", by: agent, in: search) == "face: Claude Code is clicking “Result”")
+        // A switch back to that tab finds no step of the agent there within the linger: the face.
+        #expect(pill.go(to: UUID()) == "face: Claude Code is clicking “Result”")
+        #expect(pill.go(to: inbox) == "face: Claude Code is clicking “Result”")
+    }
+
+    @Test func clearingASessionDropsItsRecordedPillSteps() {
+        let s1 = UUID(), s2 = UUID(), t1 = UUID(), t2 = UUID()
+        func at(_ t: TimeInterval) -> Date { Date(timeIntervalSinceReferenceDate: t) }
+        var tabs = MCPAgentPresence.PillTabs<String>()
+        #expect(tabs.step(.init(session: s1, tab: t1, at: at(1), words: "A"), watched: [t1], linger: 10) == .full)
+        #expect(tabs.step(.init(session: s2, tab: t2, at: at(2), words: "B"), watched: [t1], linger: 10) == nil)
+        tabs.clear(session: s1)
+        #expect(tabs.shown == nil)
+        // Switching to s2's tab still surfaces s2's step cleanly.
+        let follow = tabs.follow(shown: [t2], before: [t1], watched: [t2], at: at(3), linger: 10)
+        #expect(follow?.look == .full && follow?.newStep?.session == s2)
+        tabs.removeTabs([t2])
+        #expect(tabs.shown == nil)
+    }
+
+    /// Settings ▸ AI ▸ Agents ▸ "Show the pill only on pages the agent works in" on (Discussion #1123): a pill per tab the
+    /// agent works in, drawn only while that tab is on screen; a page the agent doesn't work in shows nothing, and a
+    /// step that names no tab has no pill. Off, #579's look above.
+    @Test(.bug("https://github.com/VictorKildahl/cra/discussions/579"), .bug("https://github.com/VictorKildahl/cra/discussions/1123"))
+    func aPillOnlyOverATabTheAgentWorksIn() {
+        let pulls = UUID(), flights = UUID(), bank = UUID()
+        // The agent works in two tabs; the user reads a third (their bank). On the bank: nothing at all. #579 put the
+        // agent's face there, and a click on it showed another tab's step and Take Over over the bank's page.
+        let agentTabs = [pulls, flights]
+        #expect(MCPAgentPresence.drawnPills(agentTabs, watched: { $0 == bank }).isEmpty)
+        // On an agent's tab: its own pill. In a split with both agent tabs: both, each over its own pane.
+        #expect(MCPAgentPresence.drawnPills(agentTabs, watched: { $0 == flights }) == [flights])
+        #expect(MCPAgentPresence.drawnPills(agentTabs, watched: { $0 == pulls || $0 == flights }) == [pulls, flights])
+    }
+
+    /// ⌘. takes over only from the tab with the keys when its pill is drawn; on a page the agent doesn't work in it
+    /// stops that page loading, as without an agent (#579 took over from any tab in the window).
+    @Test(.bug("https://github.com/VictorKildahl/cra/discussions/579"), .bug("https://github.com/VictorKildahl/cra/discussions/1123"))
+    func theStopKeyTakesOverOnlyOnTheAgentsTab() {
+        let agent = UUID(), bank = UUID()
+        #expect(MCPAgentPresence.takeOverTab(focused: agent, drawn: [agent]) == agent)
+        #expect(MCPAgentPresence.takeOverTab(focused: bank, drawn: [agent]) == nil)
+        #expect(MCPAgentPresence.takeOverTab(focused: bank, drawn: []) == nil)
+        #expect(MCPAgentPresence.takeOverTab(focused: nil, drawn: [agent]) == nil)
     }
 
     @Test func aWatchedPageScrollsOnlyToWhatIsOutOfView() throws {
@@ -188,6 +416,26 @@ struct MCPAgentPresenceTests {
         #expect(!Glow.shows(enabled: true, pillUp: false, tabWatched: true))
         #expect(!Glow.shows(enabled: true, pillUp: false, tabWatched: false))
         #expect(!Glow.shows(enabled: false, pillUp: false, tabWatched: false))
+    }
+
+    /// Victor, 3 Dec 2026: the glow went in and out at every step. Several agents in one window (a Discord run in the
+    /// tab in front, an X run in tabs out of sight) took the glow off the front page at each step of the other, and its
+    /// looks brought it back over the page they last knew of; a step that named no tab (tab_open) took it away too.
+    @Test func thePageGlowMarksATabInFrontThatAnAgentWorksInWhateverTheLastStepNamed() {
+        typealias Glow = MCPAgentPresence.PageGlow
+        let front = UUID(), hidden = UUID(), other = UUID(), right = UUID()
+        // The step's tab in front: that page.
+        #expect(Glow.tab(stepped: front, shown: [front], working: [front]) == front)
+        // A step in a tab out of sight, while an agent works in the page in front: the glow stays on that page.
+        #expect(Glow.tab(stepped: hidden, shown: [front], working: [front, hidden]) == front)
+        // A step that names no tab (tab_open) leaves it there as well: the row in front still wears the face.
+        #expect(Glow.tab(stepped: nil, shown: [front], working: [front]) == front)
+        // No agent works in the page in front (another tab came to the front, or its time ran out): no glow.
+        #expect(Glow.tab(stepped: hidden, shown: [other], working: [hidden]) == nil)
+        #expect(Glow.tab(stepped: nil, shown: [other], working: []) == nil)
+        // In a split the step's own pane comes first, else the first pane an agent works in.
+        #expect(Glow.tab(stepped: right, shown: [front, right], working: [front, right]) == right)
+        #expect(Glow.tab(stepped: hidden, shown: [front, right], working: [right, hidden]) == right)
     }
 
     @Test func thePageGlowBrightensAtAStepUnlessMotionIsReduced() {

@@ -1,6 +1,6 @@
 import Foundation
 
-/// Desktop apps (1Password, Bitwarden, AdGuard) whose browser extension reaches them through a native messaging host,
+/// Desktop apps (1Password, Bitwarden, AdGuard, Proton Pass, StopTheMadness Pro, Free Download Manager, Enpass) whose browser extension reaches them through a native messaging host,
 /// and that install the host's manifest only into the browsers they know, never into Cra's profile. Cra links other browsers' manifests only for
 /// the browsers the person imported from (reading Chrome's folder unasked set off macOS's "Data Access Blocked",
 /// #757), so someone who never imported had no 1Password connection: the extension found no host and fell back to
@@ -16,7 +16,7 @@ public enum KnownNativeHosts {
         public let paths: [String]
         public let allowedOrigins: [String]
         /// The app drives the browser through its extension, as an agent does through Cra's MCP: its manifest is written
-        /// only while Settings ▸ Agents ▸ Allow local agents to control Cra is on.
+        /// only while Settings ▸ AI ▸ Agents ▸ Allow local agents to control Cra is on.
         public var needsLocalAgents = false
 
         public var fileName: String { name + ".json" }
@@ -70,6 +70,45 @@ public enum KnownNativeHosts {
             "chrome-extension://fbohpolgemkbfphodcfgnpjcmedcjhpn/",
         ])
 
+    /// Proton Pass for Mac, from the manifest it writes for Chrome (ProtonMail/WebClients nm_install.rs and
+    /// native-messaging/config.ts, 6 Dec 2026): its `proton_pass_nm_host` in a bundle of its own under the app's Helpers,
+    /// and the Chrome Web Store, Web Store beta and Edge extensions. Proton Pass writes it only into the browsers on its
+    /// own list, so the extension said the desktop app wasn't installed and "Unlock with biometrics" never appeared (#1285).
+    public static let protonPass = Host(
+        name: "me.proton.pass.nm", description: "Proton Pass host for native messaging with the desktop app",
+        paths: ["/Applications/Proton Pass.app/Contents/Helpers/proton_pass_nm_host.app/Contents/MacOS/proton_pass_nm_host"],
+        allowedOrigins: [
+            "chrome-extension://ghmbeldphafepmbegfdlkpapadhbakde/", "chrome-extension://hlaiofkbmjenhgeinjlmkafaipackfjh/",
+            "chrome-extension://gcllgfdnfnllodcaambdaknbipemelie/",
+        ])
+
+    /// StopTheMadness Pro (Mac App Store), from the manifest it saves for Chrome (28.2, 7 Dec 2026): its Chrome helper in a
+    /// bundle of its own inside the app, and the extension the app ships in that bundle's Resources/chromium, loaded
+    /// unpacked with no manifest key, so its ID is that folder's path (UnpackedCopies.linksInPlace keeps it). The app
+    /// saves the manifest where its save dialog opens, Chrome's folder, so after an import from Arc or Dia, or none, the
+    /// extension logged "Specified native messaging host not found" and fell back to blocking scripts that open tabs (#1328).
+    public static let stopTheMadnessPro = Host(
+        name: "com.underpassapp.stopthemadnesspro", description: "StopTheMadness Pro",
+        paths: ["/Applications/StopTheMadness Pro.app/Contents/MacOS/StopTheMadness Chrome.app/Contents/MacOS/StopTheMadness Chrome"],
+        allowedOrigins: ["chrome-extension://paflpghjhdjaeapkeiophohkhagfcjih/"])
+
+    /// Free Download Manager, from the manifest it writes for Chrome (8 Dec 2026): its `wenativehost` inside the app, and
+    /// the Chrome Web Store and Edge extensions. FDM writes it only into Chrome's folder, so after an import from Arc, or
+    /// none, its extension couldn't reach the app and never took a download over (#1382).
+    public static let freeDownloadManager = Host(
+        name: "org.freedownloadmanager.fdm5.cnh", description: "Free Download Manager",
+        paths: ["/Applications/Free Download Manager.app/Contents/MacOS/wenativehost"],
+        allowedOrigins: ["chrome-extension://ahmpjcflkgiildlgicmcieglgoilbfdp/", "chrome-extension://mdfcjfioplkdchnhcpcobaheocanedjg/"])
+
+    /// Enpass, from the manifest it writes for Chrome (10 Dec 2026): its EnpassNMHost in a bundle of its own under the app's
+    /// Helpers, and the Chrome Web Store extension. Enpass writes it only into the browsers on its own list, so with
+    /// nothing imported from one of them the extension found no host and showed "Error 403: the Enpass app denied
+    /// access to the data" (#1473).
+    public static let enpass = Host(
+        name: "io.enpass.enpassnmhost", description: "Enpass Native Messaging Host",
+        paths: ["/Applications/Enpass.app/Contents/Helpers/EnpassNMHost.app/Contents/MacOS/EnpassNMHost"],
+        allowedOrigins: ["chrome-extension://kmcfomidfpdkfieipokbalgegidffkal/"])
+
     /// Claude Code, from the manifest it writes for Chrome, Brave, Arc, Edge, Chromium, Vivaldi and Opera (30 Nov
     /// 2026): its `chrome-native-host` script in `~/.claude/chrome`, and the Claude in Chrome extension. Without it the
     /// extension can't reach Claude Code (#920). Claude Code then works in the browser's pages, so only with local
@@ -79,7 +118,8 @@ public enum KnownNativeHosts {
         paths: ["~/.claude/chrome/chrome-native-host"],
         allowedOrigins: ["chrome-extension://fcoeoabgfenejglbffodgkkbkcdhcgfn/"], needsLocalAgents: true)
 
-    public static let all: [Host] = [onePassword, bitwarden, adGuard, claudeCode]
+    public static let all: [Host] = [onePassword, bitwarden, adGuard, protonPass, stopTheMadnessPro, freeDownloadManager, enpass,
+                                     claudeCode]
 
     /// The manifests Cra writes: each known host whose helper `exists`, unless `linked` (the file names already in
     /// Cra's NativeMessagingHosts folder: linked from a browser, or the person's own) has it, or it needs `localAgents`

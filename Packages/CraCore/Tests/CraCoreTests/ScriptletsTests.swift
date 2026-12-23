@@ -26,6 +26,19 @@ import Testing
         #expect(multi.call == ["set-constant", "ytInitialPlayerResponse.adPlacements", "undefined"])
     }
 
+    /// uBlock filters' Outlook.com rule (#1549): an argument that starts with a quote but doesn't end with its pair is
+    /// plain text, quotes and all, as in uBlock Origin; only quotes around the whole argument go.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1549"))
+    func quotesOnlyGoWhenTheyWrapTheWholeArgument() throws {
+        let outlook = try #require(Scriptlets.parse(#"outlook.live.com##+js(trusted-rpfr, /"features":\[/, "features":["ads-shutdown-nativeAds"\,"ads-shutdown-displayAds"\,, /\/owa\/startupdata\.ashx/)"#))
+        #expect(outlook.call == ["trusted-replace-fetch-response", #"/"features":\[/"#,
+                                 #""features":["ads-shutdown-nativeAds","ads-shutdown-displayAds","#, #"/\/owa\/startupdata\.ashx/"#])
+        #expect(Scriptlets.arguments(#" "a, b" , 'c' ,`d`"#) == ["a, b", "c", "d"])
+        #expect(Scriptlets.arguments(#""a" b, c"#) == [#""a" b"#, "c"])
+        #expect(Scriptlets.arguments(#"'open, x"#) == ["'open", "x"])
+        #expect(Scriptlets.arguments(#"'it\'s', x\,y, \d+"#) == ["it's", "x,y", #"\d+"#])
+    }
+
     @Test(.bug("https://github.com/VictorKildahl/cra/issues/845"))
     func otherListsSyntaxReadsTheSame() throws {
         // AdGuard and Adblock Plus write the same call their way.
@@ -205,5 +218,33 @@ import Testing
         // Standard settings from before stay Standard.
         let standard = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
         #expect(standard.customBlocklists.isEmpty)
+    }
+
+    @Test func hostGateExpressionMatchesTableShape() throws {
+        let gate = "G"
+        var targeted = ScriptletTable()
+        targeted.add(lines: [
+            "youtube.com##+js(json-prune, adSlots)",
+            "sub.parent.example##+js(json-prune, adSlots)",
+            "foo.*##+js(json-prune, adSlots)",
+        ], trusted: false)
+        let expr = try #require(ScriptletTable.hostGateExpression(for: targeted.json(paused: []), gate: gate))
+        #expect(expr == #"G(["sub.parent.example","youtube.com"],["foo"])"#)
+
+        var twentyFour = ScriptletTable()
+        twentyFour.add(lines: (1...24).map { "s\($0).example##+js(json-prune, adSlots)" }, trusted: false)
+        #expect(ScriptletTable.hostGateExpression(for: twentyFour.json(paused: []), gate: gate) != nil)
+
+        var twentyFive = twentyFour
+        twentyFive.add(lines: ["s25.example##+js(json-prune, adSlots)"], trusted: false)
+        #expect(ScriptletTable.hostGateExpression(for: twentyFive.json(paused: []), gate: gate) == nil)
+
+        var global = targeted
+        global.add(lines: ["##+js(json-prune, adSlots)"], trusted: false)
+        #expect(ScriptletTable.hostGateExpression(for: global.json(paused: []), gate: gate) == nil)
+
+        #expect(ScriptletTable.hostGateExpression(for: #"{"h":"\n"}"#, gate: gate) == "false")
+        #expect(ScriptletTable.hostGateExpression(for: targeted.json(paused: []), gate: "  ") == nil)
+        #expect(ScriptletTable.hostGateExpression(for: "{}", gate: gate) == nil)
     }
 }

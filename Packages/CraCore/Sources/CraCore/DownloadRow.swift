@@ -16,7 +16,9 @@ public enum DownloadRow {
     /// The line under the file name: how far it has got and how long it has left while it runs
     /// ("4.7/24.0 MB · 12s", Arc 1.174.3), Arc's failure text, or how long ago it finished ("54
     /// seconds ago"). Cra showed the speed instead of the time left (#898).
-    public static func subtitle(_ state: State, now: Date) -> String {
+    /// `host`: where the download came from. A cancelled one names its site after the word, as Arc's
+    /// downloads list does ("Cancelled · from httpcan.org", #1747); an address or localhost names none.
+    public static func subtitle(_ state: State, now: Date, host: String? = nil) -> String {
         switch state {
         case let .downloading(received, total, speed):
             guard total > 0 else { return bytes(received) }
@@ -31,7 +33,7 @@ public enum DownloadRow {
         // Arc 1.172's "Subtitle copy for a paused download".
         case .paused: return "Paused"
         case .failed: return "Failed to Download"
-        case .cancelled: return "Cancelled"
+        case .cancelled: return host.flatMap(site(ofHost:)).map { "Cancelled · from " + $0 } ?? "Cancelled"
         // At least a second: a row read just as it finished said "in 0 seconds".
         case let .finished(at): return age.localizedString(fromTimeInterval: -max(1, now.timeIntervalSince(at)))
         }
@@ -93,6 +95,13 @@ public enum DownloadRow {
         let generic: Set<Substring> = ["co", "com", "net", "org", "gov", "edu", "ac", "ne", "or", "go"]
         let keep = top.count == 2 && generic.contains(second) && labels.count >= 3 ? 3 : 2
         return labels.suffix(keep).joined(separator: ".")
+    }
+
+    /// A running download's speed as Arc's Library shows it on hover ("9.7 MB/s", Arc's "Format string for download
+    /// speed in seconds (e.g. 3 MB/s)"), nil until it has one. Cra showed nothing there (#1172).
+    public static func speedText(_ bytesPerSecond: Double?) -> String? {
+        guard let s = bytesPerSecond, s.isFinite, s >= 1 else { return nil }
+        return bytes(Int64(min(s, 1e15))) + "/s"
     }
 
     /// Bytes per second from two progress reports; nil until there is a span to measure.

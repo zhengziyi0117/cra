@@ -33,8 +33,8 @@ import Testing
             .init(frame: CGRect(x: 1728, y: 0, width: 300, height: 880), alpha: 1, isOwnPart: true),
             .init(frame: CGRect(x: 2028, y: 0, width: 1100, height: 880), alpha: 1, isOwnPart: false),
         ], covered: false),
-        .init(name: "another app over all but a 3 pt strip",
-              above: [.init(frame: CGRect(x: 1731, y: 0, width: 1397, height: 880), alpha: 1, isOwnPart: false)], covered: false),
+        .init(name: "another app over all but a 12 pt strip",
+              above: [.init(frame: CGRect(x: 1740, y: 0, width: 1388, height: 880), alpha: 1, isOwnPart: false)], covered: false),
         .init(name: "a see-through window and an app over half",
               above: [.init(frame: frame, alpha: 0, isOwnPart: false),
                       .init(frame: CGRect(x: 1728, y: 0, width: 700, height: 880), alpha: 1, isOwnPart: false)], covered: false),
@@ -51,6 +51,11 @@ import Testing
         ], covered: true),
         .init(name: "another app over all but a 1 pt strip (a shadow, a rounding)",
               above: [.init(frame: CGRect(x: 1729, y: 0, width: 1399, height: 880), alpha: 1, isOwnPart: false)], covered: true),
+        // #1043 (stanlyliao): a window manager's tiles leave a few points of Cra past the app in front.
+        .init(name: "another app over all but a 3 pt strip (a window manager's misaligned tile)",
+              above: [.init(frame: CGRect(x: 1731, y: 0, width: 1397, height: 880), alpha: 1, isOwnPart: false)], covered: true),
+        .init(name: "another app over all but an 11 pt strip",
+              above: [.init(frame: CGRect(x: 1728, y: 11, width: 1400, height: 869), alpha: 1, isOwnPart: false)], covered: true),
         .init(name: "another app given with a negative size", above: [.init(frame: CGRect(x: 3128, y: 880, width: -1400, height: -880), alpha: 1, isOwnPart: false)], covered: true),
         .init(name: "minimised, hidden or on another desktop", onScreen: false, above: [], covered: true),
         .init(name: "not on screen, its page window still listed", onScreen: false,
@@ -162,6 +167,82 @@ import Testing
         }
     }
 
+    // MARK: Off the displays
+
+    /// A 2064 × 1347 built-in display, and a second one to its right.
+    static let builtIn = CGRect(x: 0, y: 0, width: 2064, height: 1347)
+    static let right = CGRect(x: 2064, y: 0, width: 1920, height: 1080)
+
+    /// AeroSpace, a tiling window manager, makes its workspaces by moving the windows of the ones left to a corner of the
+    /// display, all of each off it but a 1 pt strip, and focuses a window of the workspace switched to. The window server
+    /// still lists Cra's window on screen with nothing in front, and macOS can call it visible, so a playing video stayed
+    /// behind and no Picture in Picture opened. Measured on this Mac on 6 Dec 2026 (AeroSpace 0.21.3): the window at
+    /// X 2063, Y 1315, 1532 × 1292 on the 2064 × 1347 display. Out of sight: what shows of it is a sliver.
+    @Test func aWindowParkedOffTheDisplaysButASliverIsOutOfSight() {
+        let parked = CGRect(x: 2063, y: 1315, width: 1532, height: 1292)
+        #expect(WindowCoverage.isCovered(frame: parked, onScreen: true, above: [], displays: [Self.builtIn]))
+        let r = WindowCoverage.read(window: Self.info(22045, pid: Self.pid, parked), inFront: [], pid: Self.pid,
+                                    displays: [Self.builtIn], isOwnPart: { _ in false })
+        #expect(r == .init(covered: true, onScreen: true, inFront: 0, ownParts: 0, seeThrough: 0, offDisplays: true))
+        #expect(r.summary == "on screen but off the displays, covered")
+        // The bottom-left corner, which AeroSpace takes when a display lies to the right: its right 1 pt column shows.
+        let left = CGRect(x: -1531, y: 1315, width: 1532, height: 1292)
+        #expect(WindowCoverage.isCovered(frame: left, onScreen: true, above: [], displays: [Self.builtIn]))
+        // All of it off every display.
+        #expect(WindowCoverage.isCovered(frame: CGRect(x: 9000, y: 9000, width: 800, height: 600), onScreen: true, above: [],
+                                         displays: [Self.builtIn, Self.right]))
+    }
+
+    /// A window dragged partly off its display, or across two, is in sight where it shows, and covered only when
+    /// windows in front cover that part. Without the displays (none listed) the whole frame counts, as before.
+    @Test func aWindowPartlyOffTheDisplaysIsInSightWhereItShows() {
+        let halfOff = CGRect(x: 1500, y: 100, width: 1200, height: 800)
+        #expect(!WindowCoverage.isCovered(frame: halfOff, onScreen: true, above: [], displays: [Self.builtIn]))
+        let overWhatShows = Above(frame: CGRect(x: 1400, y: 0, width: 700, height: 1000), alpha: 1, isOwnPart: false)
+        #expect(WindowCoverage.isCovered(frame: halfOff, onScreen: true, above: [overWhatShows], displays: [Self.builtIn]),
+                "another app over the part on the display")
+        #expect(!WindowCoverage.isCovered(frame: halfOff, onScreen: true, above: [overWhatShows], displays: []),
+                "no displays given: the part off them counts")
+        #expect(!WindowCoverage.isCovered(frame: halfOff, onScreen: true, above: [overWhatShows], displays: [Self.builtIn, Self.right]),
+                "across two displays: the part on the second shows")
+        let r = WindowCoverage.read(window: Self.info(87008, pid: Self.pid, halfOff), inFront: [], pid: Self.pid,
+                                    displays: [Self.builtIn], isOwnPart: { _ in false })
+        #expect(!r.covered)
+        #expect(!r.offDisplays)
+        #expect(r.summary == "on screen, 0 in front (0 own parts, 0 see-through), not covered")
+    }
+
+    /// Back on a workspace that AeroSpace left, the window is put back in its tile, but the window focused there can be
+    /// another app's beside Cra's: the video stayed in Picture in Picture until a click into Cra. A window that went out
+    /// of sight off the displays comes home once it is back in sight, key or not. One that another app covered, or that
+    /// went to another desktop, keeps Arc's way: home once it is key again (#117).
+    @Test func aParkedWindowBackInSightBringsItsVideoHomeWithoutKey() {
+        let parked = WindowCoverage.read(window: Self.info(22045, pid: Self.pid, CGRect(x: 2063, y: 1315, width: 1532, height: 1292)),
+                                         inFront: [], pid: Self.pid, displays: [Self.builtIn], isOwnPart: { _ in false })
+        let tile = CGRect(x: 1032, y: 54, width: 1032, height: 1292)
+        let back = WindowCoverage.read(window: Self.info(22045, pid: Self.pid, tile),
+                                       inFront: [Self.info(501, pid: Self.other, CGRect(x: 0, y: 54, width: 1032, height: 1292))],
+                                       pid: Self.pid, displays: [Self.builtIn], isOwnPart: { _ in false })
+        let leaving = WindowCoverage.Leaving(parked)
+        #expect(leaving == .offDisplays)
+        #expect(leaving.comesHomeWithoutKey(now: back), "back in its tile, another app's window beside it")
+        #expect(!leaving.comesHomeWithoutKey(now: parked), "still parked")
+        let floatingOver = WindowCoverage.read(window: Self.info(22045, pid: Self.pid, tile),
+                                               inFront: [Self.info(502, pid: Self.other, tile.insetBy(dx: -10, dy: -10))],
+                                               pid: Self.pid, displays: [Self.builtIn], isOwnPart: { _ in false })
+        #expect(!leaving.comesHomeWithoutKey(now: floatingOver), "back, but another app's window over all of it")
+
+        let covered = WindowCoverage.read(window: Self.info(87008, pid: Self.pid, tile),
+                                          inFront: [Self.info(502, pid: Self.other, tile)],
+                                          pid: Self.pid, displays: [Self.builtIn], isOwnPart: { _ in false })
+        #expect(WindowCoverage.Leaving(covered) == .covered)
+        #expect(!WindowCoverage.Leaving(covered).comesHomeWithoutKey(now: back), "covered by another app: home once key, as Arc")
+        let otherDesktop = WindowCoverage.read(window: Self.info(87008, pid: Self.pid, tile, onScreen: false), inFront: [],
+                                               pid: Self.pid, displays: [Self.builtIn], isOwnPart: { _ in false })
+        #expect(WindowCoverage.Leaving(otherDesktop) == .covered)
+        #expect(!WindowCoverage.Leaving(otherDesktop).comesHomeWithoutKey(now: back), "another desktop: home once key, as Arc")
+    }
+
     /// Another of Cra's own browser windows is in front, not a part of this one: it covers like any app.
     @Test func anotherCraWindowCovers() {
         let r = WindowCoverage.read(window: Self.info(87008, pid: Self.pid, Self.main),
@@ -207,4 +288,69 @@ import Testing
 
 extension WindowCoverageTests.Case: CustomTestStringConvertible {
     var testDescription: String { name }
+}
+
+/// #1043 came back on 0.1.70: Orca over the whole of Cra's window, "over it: Orca@0", yet "not covered", and the log
+/// didn't say which part of the window was still in sight. The detail line names the window's frame, what is left of it
+/// in sight and the frames of the windows over it.
+struct WindowCoverageDetailTests {
+    typealias T = WindowCoverageTests
+
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1043")) func namesWhatIsLeftInSight() {
+        var orca = T.info(501, pid: T.other, CGRect(x: 0, y: 53, width: 1728, height: 1064))
+        orca["kCGWindowOwnerName"] = "Orca"
+        let d = WindowCoverage.detail(window: T.info(87008, pid: T.pid, T.main),
+                                      inFront: [T.info(T.host, pid: T.pid, T.main, alpha: 0), orca],
+                                      pid: T.pid, isOwnPart: { $0 == T.host })
+        #expect(d == "window 0,33 1728x1084, left in sight: 0,33 1728x20, over it: Orca@0 0,53 1728x1064")
+    }
+
+    /// The reporter's tiles: Orca's top 8 pt below Cra's. Nothing a video is watched through, so it's out of sight.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1043")) func aWindowManagersFewPointsLeaveNothingInSight() {
+        var orca = T.info(501, pid: T.other, CGRect(x: 0, y: 41, width: 1728, height: 1076))
+        orca["kCGWindowOwnerName"] = "Orca"
+        let d = WindowCoverage.detail(window: T.info(87008, pid: T.pid, T.main),
+                                      inFront: [T.info(T.host, pid: T.pid, T.main, alpha: 0), orca],
+                                      pid: T.pid, isOwnPart: { $0 == T.host })
+        #expect(d == "window 0,33 1728x1084, left in sight: none, over it: Orca@0 0,41 1728x1076")
+        #expect(WindowCoverage.isCovered(frame: T.main, onScreen: true,
+                                         above: [.init(frame: CGRect(x: 0, y: 41, width: 1728, height: 1076), alpha: 1, isOwnPart: false)]))
+    }
+
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1043")) func coveredLeavesNothing() {
+        var orca = T.info(501, pid: T.other, CGRect(x: 0, y: 25, width: 1728, height: 1092))
+        orca["kCGWindowOwnerName"] = "Orca"
+        let d = WindowCoverage.detail(window: T.info(87008, pid: T.pid, T.main), inFront: [orca], pid: T.pid, isOwnPart: { _ in false })
+        #expect(d == "window 0,33 1728x1084, left in sight: none, over it: Orca@0 0,25 1728x1092")
+    }
+
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1043")) func manyLeftoversAreCounted() {
+        let a = T.info(501, pid: T.other, CGRect(x: 100, y: 100, width: 100, height: 100))
+        let d = WindowCoverage.detail(window: T.info(87008, pid: T.pid, T.main), inFront: [a], pid: T.pid, isOwnPart: { _ in false })
+        #expect(d.hasPrefix("window 0,33 1728x1084, left in sight: 0,200 1728x917 +3 more, over it: pid 911@0 100,100 100x100"))
+    }
+
+    @Test func snapshotSharesOnePassBetweenReadingAndDetail() {
+        var orca = T.info(501, pid: T.other, CGRect(x: 0, y: 53, width: 1728, height: 1064))
+        orca["kCGWindowOwnerName"] = "Orca"
+        let own = T.info(87008, pid: T.pid, T.main)
+        let inFront = [T.info(T.host, pid: T.pid, T.main, alpha: 0), orca]
+        var ownPartCalls = 0
+        let snapshot = WindowCoverage.Snapshot(window: own, inFront: inFront, pid: T.pid, displays: [T.builtIn]) { n in
+            ownPartCalls += 1
+            return n == T.host
+        }
+        let expectedReading = WindowCoverage.read(window: own, inFront: inFront, pid: T.pid, displays: [T.builtIn],
+                                                  isOwnPart: { $0 == T.host })
+        let expectedDetail = WindowCoverage.detail(window: own, inFront: inFront, pid: T.pid, displays: [T.builtIn],
+                                                   isOwnPart: { $0 == T.host })
+        #expect(snapshot.reading == expectedReading)
+        #expect(snapshot.detail() == expectedDetail)
+        #expect(ownPartCalls == 1)
+
+        let missing = WindowCoverage.Snapshot(window: nil, inFront: inFront, pid: T.pid, displays: [T.builtIn],
+                                              isOwnPart: { _ in true })
+        #expect(missing.reading == .init(covered: true, onScreen: false, inFront: 0, ownParts: 0, seeThrough: 0))
+        #expect(missing.detail() == "window not listed")
+    }
 }

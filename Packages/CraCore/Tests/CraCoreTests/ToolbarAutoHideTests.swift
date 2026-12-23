@@ -25,6 +25,29 @@ struct ToolbarAutoHideTests {
         #expect(saved == settings)
     }
 
+    @Test func theRevealCanSkipTheWait() throws {
+        #expect(!AppSettings().revealToolbarAtOnce)
+        let older = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+        #expect(!older.revealToolbarAtOnce)
+        #expect(ToolbarAutoHide.revealWait(atOnce: false) == ToolbarAutoHide.revealDwell)
+        #expect(ToolbarAutoHide.revealWait(atOnce: true) == 0)
+        #expect(ToolbarAutoHide.revealDuration(atOnce: true) < ToolbarAutoHide.revealDuration)
+        #expect(ToolbarAutoHide.hideDuration(atOnce: true) < ToolbarAutoHide.hideDuration)
+        #expect(ToolbarAutoHide.hideDelay(atOnce: false) == ToolbarAutoHide.hideDelay)
+        #expect(ToolbarAutoHide.hideDelay(atOnce: true) == 0)
+        #expect(ToolbarAutoHide.revealInside == 6, "both reveal settings keep Arc's strip")
+        var settings = AppSettings()
+        settings.revealToolbarAtOnce = true
+        let saved = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+        #expect(saved.revealToolbarAtOnce)
+        var tracker = ToolbarAutoHideTracker()
+        tracker.revealWait = ToolbarAutoHide.revealWait(atOnce: true)
+        tracker.hideDelay = ToolbarAutoHide.hideDelay(atOnce: true)
+        tracker.sample(.strip, at: 10)
+        #expect(tracker.shown)
+        #expect(UsageStats.reportedSettings.contains("revealToolbarAtOnce"))
+    }
+
     @Test func onlyAShownToolbarHides() {
         var settings = AppSettings()
         settings.autoHideToolbar = true
@@ -96,6 +119,9 @@ struct ToolbarAutoHideTests {
         #expect(keep(700, 678 - ToolbarAutoHide.leaveSlack))
         #expect(!keep(700, 678 - ToolbarAutoHide.leaveSlack - 1))
         #expect(keep(700, 718))
+        // Past the top edge the bar waits: 24 pt over the window, then it is gone (DiaTweaks' zone).
+        #expect(keep(700, 720 + ToolbarAutoHide.leaveOutside))
+        #expect(!keep(700, 720 + ToolbarAutoHide.leaveOutside + 1))
         #expect(!keep(100, 700))
     }
 
@@ -147,6 +173,50 @@ struct ToolbarAutoHideTests {
 
     // MARK: Coming out and going
 
+    /// A window can move under a still pointer, or Chromium can take the move. The slow look must
+    /// still find the strip, then use the normal beat for the wait and for letting the bar go.
+    @Test func idlePollingIsOnlyABackstop() throws {
+        var tracker = ToolbarAutoHideTracker()
+        let idle = try #require(tracker.pollInterval(receivesPointer: true))
+        #expect(idle == 0.25)
+        #expect(tracker.pollInterval(receivesPointer: false) == nil)
+        let point = CGPoint(x: card.midX, y: container.maxY + ToolbarAutoHide.revealOutside)
+        let strip = ToolbarAutoHide.classify(point, card: card, container: container, barHeight: bar, shown: false)
+        tracker.sample(strip, at: idle)
+        let fast = try #require(tracker.pollInterval(receivesPointer: true))
+        #expect(fast == 0.05)
+        tracker.sample(strip, at: idle + ToolbarAutoHide.revealDwell)
+        #expect(tracker.shown)
+        tracker.sample(.away, held: true, at: 1)
+        #expect(tracker.pollInterval(receivesPointer: true) == fast)
+        // Another window took the keys. Finish dismissing, then stop waking this one.
+        tracker.sample(.away, at: 2)
+        #expect(tracker.pollInterval(receivesPointer: false) == fast)
+        tracker.sample(.away, at: 2 + ToolbarAutoHide.hideDelay)
+        #expect(!tracker.shown)
+        #expect(tracker.pollInterval(receivesPointer: false) == nil)
+        #expect(tracker.pollInterval(receivesPointer: true) == idle)
+    }
+
+    @Test func aCancelledWaitOrDismissalReturnsToSlowPolling() throws {
+        var tracker = ToolbarAutoHideTracker()
+        let idle = try #require(tracker.pollInterval(receivesPointer: true))
+        tracker.sample(.strip, at: 0)
+        tracker.sample(.away, at: 0.01)
+        #expect(tracker.pollInterval(receivesPointer: true) == idle)
+        tracker.focus(true, at: 1)
+        #expect(tracker.pollInterval(receivesPointer: false) == nil)
+        tracker.focus(false, at: 2)
+        #expect(tracker.pollInterval(receivesPointer: true) == 0.05)
+        tracker.reset()
+        #expect(tracker.pollInterval(receivesPointer: true) == idle)
+        tracker.bringOut()
+        #expect(tracker.pollInterval(receivesPointer: true) == 0.05)
+        tracker.hideDelay = 0
+        tracker.sample(.away, at: 3)
+        #expect(tracker.pollInterval(receivesPointer: true) == idle)
+    }
+
     @Test func comesOutOnceThePointerHasRestedInTheStrip() {
         var tracker = ToolbarAutoHideTracker()
         let look = tracker.sample(.strip, at: 10)
@@ -154,6 +224,19 @@ struct ToolbarAutoHideTests {
         #expect(look == 10 + ToolbarAutoHide.revealDwell)
         // The pointer rests: no more samples, only the look the first one asked for.
         #expect(tracker.tick(at: 10 + ToolbarAutoHide.revealDwell) == nil)
+        #expect(tracker.shown)
+    }
+
+    /// A fresh sample starts the wait over: a scenario can ask what one pointer sample at a point does.
+    @Test func aFreshArrivalStartsTheWaitAgain() {
+        var tracker = ToolbarAutoHideTracker()
+        #expect(tracker.arrive(.strip, at: 10) == 10 + ToolbarAutoHide.revealDwell)
+        #expect(!tracker.shown)
+        #expect(tracker.arrive(.strip, at: 20) == 20 + ToolbarAutoHide.revealDwell)
+        #expect(!tracker.shown)
+        // Without the wait the same fresh sample brings it out at once.
+        tracker.revealWait = ToolbarAutoHide.revealWait(atOnce: true)
+        #expect(tracker.arrive(.strip, at: 30) == nil)
         #expect(tracker.shown)
     }
 
@@ -181,6 +264,23 @@ struct ToolbarAutoHideTests {
         #expect(look == 31 + ToolbarAutoHide.hideDelay)
         #expect(tracker.shown)
         tracker.tick(at: 31 + ToolbarAutoHide.hideDelay)
+        #expect(!tracker.shown)
+    }
+
+    /// With "show the toolbar without waiting" the bar goes on the very sample that leaves it;
+    /// only the quick slide remains. A scenario's single fresh sample hides it just the same.
+    @Test func withTheOptionOnItGoesAsThePointerLeaves() {
+        var tracker = ToolbarAutoHideTracker()
+        tracker.revealWait = ToolbarAutoHide.revealWait(atOnce: true)
+        tracker.hideDelay = ToolbarAutoHide.hideDelay(atOnce: true)
+        tracker.sample(.strip, at: 10)
+        #expect(tracker.shown)
+        tracker.sample(.bar, at: 10.01)
+        #expect(tracker.shown)
+        #expect(tracker.sample(.away, at: 10.02) == nil)
+        #expect(!tracker.shown)
+        tracker.bringOut()
+        #expect(tracker.arrive(.away, at: 20) == nil)
         #expect(!tracker.shown)
     }
 
@@ -327,6 +427,16 @@ struct ToolbarAutoHideTests {
         #expect(!tracker.shown)
         #expect(tracker == ToolbarAutoHideTracker())
     }
+
+    /// The option's waits come from the setting: a bar that stopped floating keeps them next time.
+    @Test func resetKeepsTheRevealWait() {
+        var tracker = ToolbarAutoHideTracker()
+        tracker.revealWait = ToolbarAutoHide.revealWait(atOnce: true)
+        tracker.hideDelay = ToolbarAutoHide.hideDelay(atOnce: true)
+        tracker.reset()
+        #expect(tracker.revealWait == 0)
+        #expect(tracker.hideDelay == 0)
+    }
 }
 
 /// Settings ▸ Links ▸ "Hide the Little Window toolbar until you need it" (GitHub #435): the Little
@@ -392,6 +502,9 @@ struct LittleWindowToolbarAutoHideTests {
         #expect(classify(599 - ToolbarAutoHide.revealInside - 1, shown: false) == .away)
         #expect(classify(599 - 46 - ToolbarAutoHide.leaveSlack, shown: true) == .bar)
         #expect(classify(599 - 46 - ToolbarAutoHide.leaveSlack - 1, shown: true) == .away)
+        // A bar that is out is kept through the window's top edge, 24 pt past it.
+        #expect(classify(600 + ToolbarAutoHide.leaveOutside, shown: true) == .bar)
+        #expect(classify(600 + ToolbarAutoHide.leaveOutside + 1, shown: true) == .away)
     }
 }
 
@@ -447,6 +560,9 @@ struct PeekToolbarAutoHideTests {
         #expect(classify(700 - ToolbarAutoHide.revealInside - 1, shown: false) == .away)
         #expect(classify(700 - 32 - ToolbarAutoHide.leaveSlack, shown: true) == .bar)
         #expect(classify(700 - 32 - ToolbarAutoHide.leaveSlack - 1, shown: true) == .away)
+        // A bar that is out is kept 24 pt over the window's top edge.
+        #expect(classify(700 + ToolbarAutoHide.leaveOutside, shown: true) == .bar)
+        #expect(classify(700 + ToolbarAutoHide.leaveOutside + 1, shown: true) == .away)
     }
 }
 
@@ -480,5 +596,32 @@ struct ToolbarKeyboardTests {
         #expect(!presses("\r", command: true))
         #expect(!presses(" ", option: true))
         #expect(!presses(" ", control: true))
+    }
+}
+
+/// A tab's page moving to another site in the same tab changes the window's bar when one site is in Developer Mode and
+/// the other isn't: the developer bar shows or goes at once, not at the next tab switch (GitHub #2142).
+@Suite struct WindowBarOnNavigationTests {
+    static func settings(toolbar: Bool, autoHide: Bool = false) -> AppSettings {
+        var s = AppSettings()
+        s.showToolbar = toolbar
+        s.autoHideToolbar = autoHide
+        s.toggleDeveloperMode(url: "https://github.com/")
+        return s
+    }
+
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/2142"), arguments: [
+        // toolbar hidden (Arc's default): the developer bar comes and goes with the site
+        (false, false, "https://example.com/", "https://github.com/cra", true),
+        (false, false, "https://github.com/cra", "https://example.com/", true),
+        (false, false, "https://github.com/a", "https://github.com/b", false),
+        (false, false, "https://example.com/", "https://example.org/", false),
+        // toolbar shown: the bar is there either way, so the window's layout stays
+        (true, false, "https://example.com/", "https://github.com/cra", false),
+        // a floating toolbar stops floating on a Developer Mode site
+        (true, true, "https://example.com/", "https://github.com/cra", true),
+    ])
+    func developerModeSiteChangesTheBar(toolbar: Bool, autoHide: Bool, from: String, to: String, changes: Bool) {
+        #expect(Self.settings(toolbar: toolbar, autoHide: autoHide).changesWindowBar(from: from, to: to) == changes)
     }
 }

@@ -26,8 +26,8 @@ private final class Pages {
     }
     func declining(_ tab: UUID, _ url: String) { value.declining(tab: tab, url: url, sites: sites) }
     func leaves(_ tab: UUID, _ url: String) -> Bool { value.leaves(tab: tab, to: url, sites: sites) }
-    func row(_ tab: UUID, _ url: String, _ engine: PageEngine, drm: Bool = false, _ choices: ProtectedMediaChoices) -> SafariEngineRow? {
-        value.row(tab: tab, url: url, engine: engine, askedForWidevine: drm, sites: sites, choices: choices)
+    func row(_ tab: UUID, _ url: String, _ engine: PageEngine, _ choices: ProtectedMediaChoices) -> SafariEngineRow? {
+        value.row(tab: tab, url: url, engine: engine, sites: sites, choices: choices)
     }
 }
 
@@ -101,6 +101,23 @@ struct ProtectedVideosTests {
 
     // MARK: A switched page stays that page
 
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1424"))
+    func pruningArchivedTabsAlsoForgetsUnansweredAndDeclinedPrompts() {
+        let pages = Pages(sites)
+        let waiting = UUID(), declined = UUID()
+        let choices = ProtectedMediaChoices()
+        #expect(pages.requested(waiting, film, choices) == .asks)
+        pages.declining(declined, film)
+        pages.switching(tab, film, .once)
+
+        pages.value.forgetMissingTabs { $0 == tab }
+
+        #expect(pages.prompt(waiting, film) == nil)
+        #expect(!pages.asked(waiting, film))
+        #expect(pages.requested(declined, film, choices) == .asks)
+        #expect(pages.switched[tab]?.how == .once)
+    }
+
     @Test func switchedPageHoldsForItsVideoAndSignIn() {
         let page = SwitchedPage(site: "youtube.com", key: "youtube.com/watch?v=film1", how: .once)
         for stays in [film, film + "&t=10s", "https://accounts.google.com/ServiceLogin?service=youtube",
@@ -148,7 +165,8 @@ struct ProtectedVideosTests {
         #expect(always.protectedVideos == ["athome.fandango.com"] && always.added.isEmpty)
         #expect(pages.requested(UUID(), fandangoFilm, always) == .switches)
         // Its other pages ask for Widevine too (the front page does, with nothing playing): only a
-        // play or live page is asked about or moved, with Always as well, and gets no row for asking.
+        // play or live page is asked about or moved, with Always as well, and gets no videos' row for asking:
+        // the whole-site switch every web page has.
         for browse in ["https://athome.fandango.com/", "https://athome.fandango.com/content/browse/details/Total-Recall/7236",
                        "https://athome.fandango.com/content/browse/playlist", "https://athome.fandango.com/content/account/login"] {
             #expect(!sites.playsVideo(at: browse), "\(browse)")
@@ -156,7 +174,7 @@ struct ProtectedVideosTests {
             #expect(pages.requested(UUID(), browse, always) == .nothing, "\(browse)")
             let other = UUID()
             _ = pages.requested(other, browse, ProtectedMediaChoices())
-            #expect(pages.prompt(other, browse) == nil && pages.row(other, browse, .chromium, drm: true, ProtectedMediaChoices()) == nil)
+            #expect(pages.prompt(other, browse) == nil && pages.row(other, browse, .chromium, ProtectedMediaChoices()) == .off)
         }
         #expect(sites.playsVideo(at: fandangoFilm) && sites.playsVideo(at: "https://athome.fandango.com/content/browse/live/123/456"))
         // YouTube names no paths: any of its pages that asks is asked about. Off a mixed site: false.
@@ -318,22 +336,23 @@ struct ProtectedVideosTests {
         let none = ProtectedMediaChoices()
         let youTube = try! #require(sites.mixedSite(for: film))
         let always = none.switchingProtectedVideos(true, on: youTube)
-        func row(_ url: String, _ engine: PageEngine, drm: Bool = false, _ choices: ProtectedMediaChoices) -> SafariEngineRow? {
-            pages.row(tab, url, engine, drm: drm, choices)
+        func row(_ url: String, _ engine: PageEngine, _ choices: ProtectedMediaChoices) -> SafariEngineRow? {
+            pages.row(tab, url, engine, choices)
         }
-        // As before for whole sites: on for a WebKit page, off for a Chromium page that asked, else no row.
+        // Whole sites: on for a WebKit page, off for any Chromium web page (#1203; it took a request for
+        // Widevine before), no row for a page that isn't the web's.
         #expect(row("https://www.netflix.com/", .webKit, none) == .on)
-        #expect(row("https://stream.example.org/", .chromium, drm: true, none) == .off)
-        #expect(row("https://stream.example.org/", .chromium, none) == nil)
-        // A mixed site: nothing until a page asks, then Off.
-        #expect(row(film, .chromium, none) == nil)
-        #expect(row(film, .chromium, drm: true, none) == nil, "a mixed site's row follows the request Cra saw, per page")
+        #expect(row("https://stream.example.org/", .chromium, none) == .off)
+        #expect(row("chrome://settings", .chromium, none) == nil)
+        // A mixed site: the whole-site switch until a page asks, then the videos' Off, per page.
+        #expect(row(film, .chromium, none) == .off, "a mixed site's videos' row follows the request Cra saw, per page")
         _ = pages.requested(tab, film, none)
         #expect(row(film, .chromium, none) == .videosOff)
-        #expect(row("https://www.youtube.com/watch?v=cat", .chromium, none) == nil)
+        #expect(row("https://www.youtube.com/watch?v=cat", .chromium, none) == .off)
         // Always: on any page of the site, switched or not.
         #expect(row("https://www.youtube.com/", .chromium, always) == .protectedVideos)
-        #expect(row("https://music.youtube.com/", .chromium, always) == nil)
+        // YouTube Music isn't the mixed site: an ordinary one, with the whole-site switch.
+        #expect(row("https://music.youtube.com/", .chromium, always) == .off)
         // Switched Once; with Always in force the row says that instead.
         pages.switching(tab, film, .once)
         #expect(row(film, .webKit, none) == .thisVideo)

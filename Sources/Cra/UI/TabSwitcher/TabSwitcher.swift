@@ -10,6 +10,44 @@ import SwiftUI
 @MainActor
 @Observable
 final class TabSwitcher {
+    private(set) var items: [Item] = []
+
+    var selectedIndex = 0
+
+    private(set) var isOpen = false
+
+    /// The space's selection colour and appearance, set before opening.
+    var highlight: Color = .clear
+
+    var isDark = true
+
+    var palette: SpacePalette?
+
+    @ObservationIgnored var onShow: () -> Void = {}
+
+    @ObservationIgnored var onHide: () -> Void = {}
+
+    @ObservationIgnored var onCommit: (UUID) -> Void = { _ in }
+
+    /// The direction a key press cycles in when it is one of the switcher's own shortcuts.
+    @ObservationIgnored var direction: (NSEvent) -> Int? = { _ in nil }
+
+    @ObservationIgnored private var hold: NSEvent.ModifierFlags = []
+
+    @ObservationIgnored private var monitor: Any?
+
+    @ObservationIgnored private var showWork: DispatchWorkItem?
+
+    @ObservationIgnored private var pointerAtShow: NSPoint?
+
+    init() {
+        NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.cancel() }
+        }
+    }
+}
+
+extension TabSwitcher {
     struct Item: Identifiable {
         /// The tab picking the card goes to (a split's pane on screen or used last).
         let id: UUID
@@ -36,45 +74,24 @@ final class TabSwitcher {
         var icon: NSImage?
     }
 
-    private(set) var items: [Item] = []
-    var selectedIndex = 0
-    private(set) var isOpen = false
-    /// The space's selection colour and appearance, set before opening.
-    var highlight: Color = .clear
-    var isDark = true
-    var palette: SpacePalette?
-
-    @ObservationIgnored var onShow: () -> Void = {}
-    @ObservationIgnored var onHide: () -> Void = {}
-    @ObservationIgnored var onCommit: (UUID) -> Void = { _ in }
-    /// The direction a key press cycles in when it is one of the switcher's own shortcuts.
-    @ObservationIgnored var direction: (NSEvent) -> Int? = { _ in nil }
-
-    @ObservationIgnored private var hold: NSEvent.ModifierFlags = []
-    @ObservationIgnored private var monitor: Any?
-    @ObservationIgnored private var showWork: DispatchWorkItem?
-    @ObservationIgnored private var pointerAtShow: NSPoint?
-
-    init() {
-        NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.cancel() }
-        }
-    }
+    /// Testing (#1759): the modifier keys a posted ⌃Tab finds held, as a person's hand on ⌃ keeps them, until the
+    /// switcher closes. A scenario's posted key leaves the keyboard's own state alone.
+    static var debugKeysHeld: NSEvent.ModifierFlags?
 
     /// The switcher's shortcut (⌃Tab forward, ⌃⇧Tab back). The first press opens it on the
     /// next (or last) card; the shortcut's modifiers are what holds it open.
-    func cycle(_ delta: Int, event: NSEvent?, items make: () -> [Item]) {
+    func cycle(_ delta: Int, current: UUID?, event: NSEvent?, items make: () -> [Item]) {
         if isOpen { move(delta); return }
         let list = make()
         // Arc 1.171 shows the switcher with one open tab too (its only card); with none, nothing.
         guard !list.isEmpty else { return }
         items = list
-        selectedIndex = list.count == 1 ? 0 : delta > 0 ? 1 : list.count - 1
+        selectedIndex = delta > 0 ? (list[0].id == current ? 1 % list.count : 0) : list.count - 1
         isOpen = true
         // From a menu or the command bar nothing is held: switch straight away.
         let pressed = event.flatMap { $0.type == .keyDown ? $0.modifierFlags : nil } ?? []
         hold = pressed.intersection([.control, .option, .command])
-        guard !hold.isEmpty, NSEvent.modifierFlags.isSuperset(of: hold) else { commit(); return }
+        guard !hold.isEmpty, (Self.debugKeysHeld ?? NSEvent.modifierFlags).isSuperset(of: hold) else { commit(); return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown]) { [weak self] event in
             guard let self else { return event }
             return self.handle(event)
@@ -153,12 +170,21 @@ final class TabSwitcher {
 
     private func close() {
         isOpen = false
+        Self.debugKeysHeld = nil
         showWork?.cancel()
         showWork = nil
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
         pointerAtShow = nil
         onHide()
+    }
+
+    /// A key press a window got without the app's key monitors seeing it: Chrome hands the keys of a page that has
+    /// the keyboard straight to its window, so the open switcher saw ⌃Tab (its shortcut, through the menu) but none of
+    /// its other keys, the arrows among them (#1611). True when the switcher took it.
+    func takesKey(_ event: NSEvent) -> Bool {
+        guard isOpen, monitor != nil, event.type == .keyDown else { return false }
+        return handle(event) == nil
     }
 
     /// Every key goes to the switcher while it is open; releasing the held modifier switches.

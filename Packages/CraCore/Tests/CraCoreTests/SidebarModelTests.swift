@@ -150,7 +150,9 @@ struct SidebarModelTests {
         (SearchEngine.google, "Google", "https://www.google.com/search?q=a%20b%26c", "https://www.google.com/complete/search?client=chrome&ie=utf-8&oe=utf-8&q=a%20b%26c"),
         (.duckduckgo, "DuckDuckGo", "https://duckduckgo.com/?q=a%20b%26c", "https://duckduckgo.com/ac/?type=list&q=a%20b%26c"),
         (.bing, "Bing", "https://www.bing.com/search?q=a%20b%26c", "https://api.bing.com/osjson.aspx?query=a%20b%26c"),
+        (.brave, "Brave", "https://search.brave.com/search?q=a%20b%26c", "https://search.brave.com/api/suggest?q=a%20b%26c"),
         (.kagi, "Kagi", "https://kagi.com/search?q=a%20b%26c", "https://kagi.com/api/autosuggest?q=a%20b%26c"),
+        (.ecosia, "Ecosia", "https://www.ecosia.org/search?q=a%20b%26c", "https://ac.ecosia.org/autocomplete?type=list&q=a%20b%26c"),
         (.startpage, "Startpage", "https://www.startpage.com/sp/search?query=a%20b%26c", "https://www.startpage.com/osuggestions?q=a%20b%26c"),
     ])
     func searchEngines(engine: SearchEngine, label: String, search: String, suggest: String) {
@@ -281,6 +283,16 @@ struct SidebarModelTests {
         let item = SidebarItem.tab("https://example.com", parent: nil)
         let archived = ArchivedItem(archivedAt: Date(), reason: .manual, sourceSpaceID: nil, wasPinned: false, item: item)
         #expect(archived.id == item.id && archived.fromLittleWindow == nil && archived.sourceFolderID == nil && archived.sourceIndex == nil)
+    }
+
+    /// Victor, 5 Dec 2026: a fresh install's first space follows macOS, Sky while it is light and Graphite while it is
+    /// dark, where it was Ink (dark blue-grey to purple) on either.
+    @Test func aFreshSidebarsFirstSpaceIsSkyInLightAndGraphiteInDark() {
+        let theme = SidebarDocument.fresh().spaces[0].theme
+        #expect(theme.followsSystem)
+        let light = theme.resolved(systemDark: false), dark = theme.resolved(systemDark: true)
+        #expect(light.colors == ["#DCEBFF", "#F2F7FF"] && light.appearance == "light")
+        #expect(dark.colors == ["#1E1F24", "#2C2E36"] && dark.appearance == "dark")
     }
 
     @Test func memberwiseValues() {

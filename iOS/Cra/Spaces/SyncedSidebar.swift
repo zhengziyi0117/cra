@@ -1,5 +1,6 @@
 import CraCore
 import Foundation
+import UIKit
 
 /// The Mac's sidebar, as it arrives through sync. The Mac app writes `sidebar.json` into a `Cra`
 /// folder in its iCloud Documents container (Settings ▸ General ▸ Sync there); the phone reads
@@ -19,6 +20,8 @@ enum SyncedSidebar {
         var document: SidebarDocument
         var handled: Set<UUID>
         var pins: PhonePins
+        /// The Mac's Settings ▸ Tabs ▸ "More folder icons", which decides how its folders' icons are drawn (#1446).
+        var moreFolderIcons = true
 
         var shown: SidebarDocument { pins.applied(to: document, handled: handled, now: Date()) }
     }
@@ -70,6 +73,9 @@ enum SyncedSidebar {
         var mac: Mac?
     }
 
+    /// Whether the Mac draws its folders' emoji and Replace Folder, as last read; on until a read says.
+    static var moreFolderIcons: Bool { mac?.moreFolderIcons ?? true }
+
     /// Keeps the read's Mac sidebar and pins; the state to show, with the pins still waiting in it.
     private static func remember(_ found: Found) -> State {
         guard let read = found.mac else { return found.state }
@@ -112,6 +118,22 @@ enum SyncedSidebar {
         })
     }
 
+    /// The Mac's Spaces in its order, as last read: empty while no Mac's sidebar is on the phone.
+    static var macSpaceIDs: [UUID] { mac.map { MobileSpaces.spaces(in: $0.document).map(\.id) } ?? [] }
+
+    /// A tab left on the phone, to a Space's Today (`MobileMacToday`): written beside the Mac's bundle with the pins; the
+    /// Spaces sheet shows it at once and a Mac carries it out at its next look.
+    static func send(_ request: PhonePins.Request) {
+        guard let folder = mac?.folder else { return }
+        PhonePinsStore.change(in: folder, { $0.requests.append(request) }, done: { pins in
+            guard var read = mac else { return }
+            read.pins = pins
+            mac = read
+            sheet.remember(.spaces(read.shown), askedICloud: false)
+            NotificationCenter.default.post(name: changed, object: nil)
+        })
+    }
+
     /// Whether the Mac's Spaces are on the phone already, without asking iCloud for them.
     static func hasSpaces(_ done: @escaping (Bool) -> Void) {
         // Signed out of iCloud there is nothing to find, and finding the container can take seconds.
@@ -141,6 +163,18 @@ enum SyncedSidebar {
     /// Made once a launch, so a pin picked on it names Spaces and folders the next read still has.
     private static let demoDocument = demo()
 
+    /// A 96 px black ring with a dot, as the Mac stores a Space's picture: a PNG no SF Symbol or emoji looks like.
+    private static func demoPicture() -> Data? {
+        UIGraphicsImageRenderer(size: CGSize(width: 96, height: 96)).image { context in
+            UIColor.black.setStroke()
+            UIColor.black.setFill()
+            let ring = UIBezierPath(ovalIn: CGRect(x: 12, y: 12, width: 72, height: 72))
+            ring.lineWidth = 14
+            ring.stroke()
+            context.cgContext.fillEllipse(in: CGRect(x: 36, y: 36, width: 24, height: 24))
+        }.pngData()
+    }
+
     private static func demo() -> SidebarDocument {
         var document = SidebarDocument.fresh()
         let space = document.spaces[0]
@@ -149,9 +183,29 @@ enum SyncedSidebar {
         var work = SidebarItem.folder("Work", parent: space.pinnedContainerID)
         let docs = SidebarItem.tab("https://example.com/docs", title: "Docs", parent: work.id)
         work.children = [docs.id]
+        // `-CraDemoFolderIcons YES`: Work wears Arc's star, and an "Ideas" folder a bulb in the folder's place (#1446).
+        let folderIcons = LaunchOptions.value("CraDemoFolderIcons") == "YES"
+        if folderIcons {
+            work.folderSymbol = .star
+            // In a punchy one-colour red on Light, which the phone's light sheet washed pale (#1446).
+            var red = SpaceTheme(colors: ["#E5383B"], intensity: 0.9, noise: 0, appearance: "light")
+            red.solid = true
+            document.spaces[0].theme = red
+        }
         let story = SidebarItem.tab("https://example.com/story", title: "A Story", parent: space.todayContainerID)
-        document.items += [inbox, work, docs, story]
-        for (container, children) in [(space.pinnedContainerID, [inbox.id, work.id]), (space.todayContainerID, [story.id])] {
+        var ideas = SidebarItem.folder("Ideas", parent: space.pinnedContainerID)
+        ideas.folderEmoji = "💡"
+        ideas.folderIconReplaces = true
+        // And a GitHub live folder, which the Mac draws with GitHub's mark on its front.
+        var pulls = SidebarItem.folder("Pull Requests", parent: space.pinnedContainerID)
+        var live = LiveFolderData()
+        live.source = .plugin
+        live.plugin = LiveFolderPluginConfiguration(id: "cra.github", settings: [:], filters: [], sessionOrigins: [])
+        pulls.liveFolder = live
+        let iconFolders = folderIcons ? [ideas, pulls] : []
+        document.items += [inbox, work, docs, story] + iconFolders
+        let pinned = [inbox.id, work.id] + iconFolders.map(\.id)
+        for (container, children) in [(space.pinnedContainerID, pinned), (space.todayContainerID, [story.id])] {
             if let index = document.items.firstIndex(where: { $0.id == container }) { document.items[index].children = children }
         }
         let playID = UUID()
@@ -161,6 +215,12 @@ enum SyncedSidebar {
                                      favoritesContainerID: containers[0].id, pinnedContainerID: containers[1].id,
                                      todayContainerID: containers[2].id, createdAt: Date()))
         document.spaceOrder.append(playID)
+        // With the folder icons, Play's icon is a one-colour picture the Mac tints, in place of its emoji.
+        if folderIcons, let i = document.spaces.firstIndex(where: { $0.id == playID }) {
+            document.spaces[i].emoji = ""
+            document.spaces[i].iconImage = demoPicture()
+            document.spaces[i].iconImageTinted = true
+        }
         // `-CraDemoSpaces <n>`: n more empty Spaces, more than the icon bar can show at once (#885).
         let extra = max(0, LaunchOptions.value("CraDemoSpaces").flatMap(Int.init) ?? 0)
         let emojis = ["🧪", "📚", "🎵", "✈️", "🚌", "🧭", "🛠️", "🌱", "📷", "🍳", "🏠", "🎯"]
@@ -181,7 +241,7 @@ enum SyncedSidebar {
         // `-CraSyncDelay <seconds>`: a read as slow as a phone's iCloud can be, for a test.
         if let delay = LaunchOptions.value("CraSyncDelay").flatMap(Double.init) { Thread.sleep(forTimeInterval: delay) }
         guard let folder else { return Found(state: .unavailable) }
-        if LaunchOptions.value("CraSyncDir") == "demo" { return found(demoDocument, handled: [], in: folder) }
+        if LaunchOptions.value("CraSyncDir") == "demo" { return found(demoDocument, handled: [], in: folder, moreFolderIcons: true) }
         let file = folder.appendingPathComponent(SettingsSync.sidebarName)
         let manager = FileManager.default
         // Not downloaded yet: ask for it; the next look finds it.
@@ -193,12 +253,20 @@ enum SyncedSidebar {
         // The requests a Mac handled: the manifest the same Mac wrote with this sidebar.
         let manifest = coordinatedRead(folder.appendingPathComponent(SettingsSync.manifestName))
             .flatMap { try? manifestDecoder.decode(SyncManifest.self, from: $0) }
-        return found(document, handled: Set(manifest.map { Array($0.phonePinsHandled.keys) } ?? []), in: folder)
+        // The Mac's settings.json says how its folders' icons are drawn; asked for when iCloud hasn't brought it yet.
+        let settings = folder.appendingPathComponent(SettingsSync.settingsName)
+        if !manager.fileExists(atPath: settings.path),
+           manager.fileExists(atPath: folder.appendingPathComponent(SettingsSync.placeholderName(for: SettingsSync.settingsName)).path) {
+            try? manager.startDownloadingUbiquitousItem(at: settings)
+        }
+        return found(document, handled: Set(manifest.map { Array($0.phonePinsHandled.keys) } ?? []), in: folder,
+                     moreFolderIcons: MobileSpaces.macMoreFolderIcons(settings: coordinatedRead(settings)))
     }
 
-    private static func found(_ document: SidebarDocument, handled: Set<UUID>, in folder: URL) -> Found {
+    private static func found(_ document: SidebarDocument, handled: Set<UUID>, in folder: URL, moreFolderIcons: Bool) -> Found {
         let pins = PhonePinsStore.pending(in: folder, document: document, handled: handled)
-        return Found(state: .spaces(document), mac: Mac(folder: folder, document: document, handled: handled, pins: pins))
+        return Found(state: .spaces(document), mac: Mac(folder: folder, document: document, handled: handled, pins: pins,
+                                                        moreFolderIcons: moreFolderIcons))
     }
 
     private static func coordinatedRead(_ url: URL) -> Data? {

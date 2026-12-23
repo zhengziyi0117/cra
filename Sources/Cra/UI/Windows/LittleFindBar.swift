@@ -1,5 +1,5 @@
 import AppKit
-import CraCEF
+import CraEngine
 
 /// Find in page for a Little Window or a Peek (#577): the browser window's bar (FindBarView in a
 /// FindBarPanel), top trailing over this window's page, finding on that page. The browser window's
@@ -12,7 +12,7 @@ final class LittleFindBar {
     let overlay = OverlayState()
     /// The page's search, and what Ask on Page reads of it.
     let page: LittlePageAsk
-    private var panel: FindBarPanel?
+    private(set) var panel: FindBarPanel?
     private var findView: NSView?
     /// The Little Window (or Peek) the bar hangs on.
     private let window: () -> NSWindow?
@@ -67,6 +67,7 @@ final class LittleFindBar {
     /// Edit ▸ Find's commands on this window's page.
     func perform(_ command: FindCommand) {
         switch command.effect(barShown: overlay.findVisible) {
+        case .showBar where command.showsBarWithSelection(barHasKeys: panel?.isKeyWindow == true): showSearchingSelection()
         case .showBar: show()
         case .search(let forward): find(overlay.findQuery, forward: forward)
         case .searchSelection: useSelection()
@@ -84,7 +85,7 @@ final class LittleFindBar {
         if opening, !overlay.findQuery.isEmpty { find(overlay.findQuery, forward: true) }
         if focus { overlay.findFocusToken += 1 }
         let panel = self.panel ?? makePanel()
-        if panel.parent !== window { window.addChildWindow(panel, ordered: .above) }
+        panel.attach(to: window)
         refit()
         if focus { panel.makeKeyAndOrderFront(nil) } else { panel.orderFront(nil) }
     }
@@ -97,14 +98,13 @@ final class LittleFindBar {
         ask?.reset()
         stop(clearSelection: true)
         guard let panel else { return }
-        let hadKeys = panel.isKeyWindow
-        panel.parent?.removeChildWindow(panel)
-        panel.orderOut(nil)
+        let wasKey = panel.isKeyWindow, hadKeys = panel.holdsFirstResponder
+        panel.detach()
         // Typing goes back to the page, unless the keys had already gone elsewhere.
         if refocus, hadKeys, let window = window() {
-            window.makeKey()
+            if wasKey { window.makeKey() }
             if let b = browser() {
-                if let host = b.hostWindow, host.parent === window { host.makeKey() }
+                if let host = b.hostWindow, host.hangs(on: window) { host.makeKey() }
                 else if let render = EmbeddedPages.renderView(in: b.containerView) { window.makeFirstResponder(render) }
                 b.setFocused(true)
             }
@@ -193,22 +193,65 @@ final class LittleFindBar {
     /// Use Selection for Find (⌘E): the selection goes on the find pasteboard, as macOS apps share
     /// it, and the bar searches it.
     private func useSelection() {
-        guard let b = browser() else { return }
-        b.sendDevToolsMethod("Runtime.evaluate", params: #"{"expression":"getSelection().toString()","returnByValue":true}"#) { [weak self, weak b] result, _ in
+        readSelection { [weak self] selection in
+            let text = (selection ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let self, !text.isEmpty else { return }
+            let pb = NSPasteboard(name: .find)
+            pb.clearContents()
+            pb.setString(text, forType: .string)
+            self.show(searching: text)
+        }
+    }
+
+    /// ⌘F waiting for the page's selection; a newer ⌘F replaces it.
+    private var selectionWait: ScheduledWork?
+
+    /// Find… (⌘F) as in the browser window: the page's selected text becomes the search; with none,
+    /// or the page silent for FindCommand.selectionWait, the bar opens with the last search.
+    private func showSearchingSelection() {
+        selectionWait?.cancel()
+        let wait = (clock ?? LiveScheduler.shared).after(FindCommand.selectionWait) { [weak self] in
+            self?.selectionWait = nil
+            self?.show()
+        }
+        selectionWait = wait
+        // The page's selection, collapsed to its start as it is read: its find then starts at the selected word.
+        let asked = readSelection(params: FindCommand.selectionParams) { [weak self] selection in
+            guard let self, self.selectionWait === wait else { return }
+            wait.cancel()
+            self.selectionWait = nil
+            if let query = selection.flatMap(FindCommand.query(fromSelection:)) { self.show(searching: query) } else { self.show() }
+        }
+        if !asked {
+            wait.cancel()
+            selectionWait = nil
+            show()
+        }
+    }
+
+    private func show(searching text: String) {
+        // Typing doesn't search in a conversation; this explicit Find command still does.
+        let needsSearch = overlay.findVisible && (overlay.findQuery == text || !findsWhileTyping)
+        overlay.findQuery = text
+        show()
+        if needsSearch { find(text, forward: true) }
+    }
+
+    /// The page's selected text, or nil when the window shows another page by the time it answers.
+    /// False when there is no page to ask.
+    @discardableResult
+    private func readSelection(params: String = #"{"expression":"getSelection().toString()","returnByValue":true}"#,
+                               _ done: @escaping (String?) -> Void) -> Bool {
+        guard let b = browser() else { return false }
+        b.sendDevToolsMethod("Runtime.evaluate", params: params) { [weak self, weak b] result, _ in
             MainActor.assumeIsolated {
+                guard let self else { return }
+                guard let b, self.browser() === b else { done(nil); return }
                 let o = result.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
-                let text = ((o?["result"] as? [String: Any])?["value"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                guard let self, let b, self.browser() === b, !text.isEmpty else { return }
-                let pb = NSPasteboard(name: .find)
-                pb.clearContents()
-                pb.setString(text, forType: .string)
-                // Typing doesn't search in a conversation; this explicit Find command still does.
-                let needsSearch = self.overlay.findVisible && (self.overlay.findQuery == text || !self.findsWhileTyping)
-                self.overlay.findQuery = text
-                self.show()
-                if needsSearch { self.find(text, forward: true) }
+                done((o?["result"] as? [String: Any])?["value"] as? String ?? "")
             }
         }
+        return true
     }
 
     private func stop(clearSelection: Bool) {
@@ -236,6 +279,8 @@ final class LittleFindBar {
         }
         // Little Arc's palette is dark whatever macOS uses; a Peek follows macOS.
         panel.appearance = window()?.appearance
+        // In a Peek's card drawn in its browser window; a Little Window keeps the panel.
+        if let w = window() as? LittleWindow { panel.draw(in: w) }
         self.panel = panel
         return panel
     }
@@ -248,7 +293,7 @@ final class LittleFindBar {
         let focused = editor?.delegate is NSTextField
         let f = panel.frame
         return "little find \(label): visible=1 top=\(Int(page.rect.maxY - f.maxY)) trailing=\(Int(page.rect.maxX - f.maxX)) "
-            + "child=\(panel.parent === window() ? 1 : 0) focused=\(focused ? 1 : 0) "
+            + "child=\(panel.hangs(on: window()) ? 1 : 0) focused=\(focused ? 1 : 0) "
             + "count=\(overlay.findMatchCount.map(String.init) ?? "none") active=\(overlay.findActiveMatch) query=\(overlay.findQuery)"
     }
 
@@ -268,5 +313,7 @@ final class LittleFindBar {
     }
 
     /// For `cra://debug?key=…&target=littleFind`: the bar's panel, which has the keys while it is up.
-    var debugPanel: NSWindow? { overlay.findVisible ? panel : nil }
+    var debugPanel: NSWindow? { overlay.findVisible ? panel?.drawnIn : nil }
+
+    var barHasKeys: Bool { panel?.holdsFirstResponder ?? false }
 }

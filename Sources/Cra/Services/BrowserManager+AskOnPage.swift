@@ -1,5 +1,5 @@
 import AppKit
-import CraCEF
+import CraEngine
 import UniformTypeIdentifiers
 
 /// Captured browser ownership, not a URL cache key. Reloading the same address changes the revision.
@@ -12,6 +12,12 @@ struct AskOnPageContext: Equatable {
     let url: String
     let profilePath: String?
     let incognito: Bool
+
+    /// The same page, at the revision a load that leaves it the same page moved its tab to.
+    func at(navigationRevision: UInt) -> AskOnPageContext {
+        AskOnPageContext(tabID: tabID, spaceID: spaceID, runtime: runtime, navigationRevision: navigationRevision,
+                         focusRevision: focusRevision, url: url, profilePath: profilePath, incognito: incognito)
+    }
 }
 
 extension BrowserManager: AskOnPagePageSource {
@@ -75,7 +81,7 @@ extension BrowserManager: AskOnPagePageSource {
                 }
                 guard error == nil, let lookup = AskOnPageQuoteDOM.result(result) else { self.finishAskOnPageQuote(nil); return }
                 guard case .match(let match) = lookup else { self.finishAskOnPageQuote(false); return }
-                // The guarded overload repeats native authorization after CEF's asynchronous world setup.
+                // The guarded overload repeats native authorization after the bridge's asynchronous world setup.
                 // Its final dispatch is the IPC commit point. JS binds this effect to the lookup document lease.
                 browser.evaluate(inIsolatedWorld: PageScript.world,
                     params: Self.quoteEvaluation(AskOnPageQuoteDOM.effect(text, url: context.url, lease: request.id, match: match)),

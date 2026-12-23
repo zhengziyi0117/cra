@@ -35,7 +35,8 @@ enum NowPlayingIslandMetrics {
                                            gap: 6, peek: 6, peekInset: 5, inset: 8, ghostRow: false,
                                            openDuration: 0.2, openCurve: (0.15, 0.85, 0.3, 1), closeDuration: 0.2,
                                            closeCurve: (0.15, 0.85, 0.3, 1), hoverDelay: 0,
-                                           openHeight: { CGFloat(NowPlayingIsland.openLayout(width: Double($0)).height) })
+                                           openHeight: { CGFloat(NowPlayingIsland.openLayout(width: Double($0)).height) },
+                                           corner: { corner })
 }
 
 @MainActor
@@ -57,8 +58,8 @@ final class NowPlayingIslandCardView: NSView, NowPlayingCard {
     private let title = NSTextField.sidebarLabel(size: 13.5, weight: .semibold)
     private let artist = NSTextField.sidebarLabel(size: 12)
     private let scrubber = NowPlayingIslandScrubber()
-    private let elapsed = NSTextField(labelWithString: "")
-    private let remaining = NSTextField(labelWithString: "")
+    private let elapsed = NowPlayingClockLabel(labelWithString: "")
+    private let remaining = NowPlayingClockLabel(labelWithString: "")
     private let pip: SidebarGlyphButton
     private let close: SidebarGlyphButton
     private let back: SidebarGlyphButton
@@ -66,12 +67,21 @@ final class NowPlayingIslandCardView: NSView, NowPlayingCard {
     private let playPause: SidebarGlyphButton
     private let trailing: SidebarGlyphButton
     private let volume: SidebarGlyphButton
+    /// A call's microphone and camera (#1054), at rest in the end button's place and open in the transport's.
+    private let restMicrophone: SidebarGlyphButton
+    private let restCamera: SidebarGlyphButton
+    private let microphone: SidebarGlyphButton
+    private let camera: SidebarGlyphButton
     private let slider = NowPlayingVolumeSlider()
     private let fill: NowPlayingFillView
     private let perform: (NowPlaying.Action) -> Void
     private var model: NowPlayingCardModel?
     private var transport: (leading: NowPlayingIsland.Transport, trailing: NowPlayingIsland.Transport) = (.previousTrack, .nextTrack)
     private var opened = false
+    /// The whole updates `apply` made (the colours set again, the card laid out) since cra://debug's last readout.
+    private var applies = 0
+    /// The layout passes that reached the card or its times since cra://debug's last count (the tray's debugLayouts).
+    var layouts = 0
     var colors: NowPlayingColors { didSet { applyColors() } }
     var drawerOpen = false {
         didSet {
@@ -104,6 +114,11 @@ final class NowPlayingIslandCardView: NSView, NowPlayingCard {
         playPause = button("pause.fill", 36, 20, "Pause") { forward(.togglePlayback) }
         trailing = button("forward.end.fill", 36, 17, "Next Track") { forward(.next) }
         volume = button("speaker.wave.3.fill", 28, 13, "Adjust Tab Volume") { forward(.toggleMute) }
+        let restSize = CGFloat(NowPlayingIsland.restCallButton)
+        restMicrophone = button("mic", restSize, Self.restCallIcon, "Toggle Microphone") { forward(.call(.microphone)) }
+        restCamera = button("video.fill", restSize, Self.restCallIcon, "Toggle Camera") { forward(.call(.camera)) }
+        microphone = button("mic", 36, Self.openCallIcon, "Toggle Microphone") { forward(.call(.microphone)) }
+        camera = button("video.fill", 36, Self.openCallIcon, "Toggle Camera") { forward(.call(.camera)) }
         fill = NowPlayingFillView(colors: colors)
         super.init(frame: .zero)
         Self.all.add(self)
@@ -123,15 +138,12 @@ final class NowPlayingIslandCardView: NSView, NowPlayingCard {
         lineMask.startPoint = CGPoint(x: 0, y: 0.5)
         lineMask.endPoint = CGPoint(x: 1, y: 0.5)
         lineBox.addSubview(line)
-        lineBox.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(lineClicked)))
         end.onClick = { [weak self] in self?.act(.togglePlayback) }
-        for v in [restCover, lineBox, end] as [NSView] { rest.addSubview(v) }
+        for v in [restCover, lineBox, end, restMicrophone, restCamera] as [NSView] { rest.addSubview(v) }
         addSubview(rest)
 
         // Open.
         cover.onClick = { [weak self] in self?.act(.show) }
-        let titleClick = NSClickGestureRecognizer(target: self, action: #selector(lineClicked))
-        title.addGestureRecognizer(titleClick)
         scrubber.onSeek = { [weak self] fraction in
             guard let self, let d = self.model?.media?.duration else { return }
             self.act(.seek(NowPlayingIsland.seekTarget(fraction: fraction, duration: d)))
@@ -140,12 +152,15 @@ final class NowPlayingIslandCardView: NSView, NowPlayingCard {
             l.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
             l.isBordered = false
             l.drawsBackground = false
+            l.onLayout = { [weak self] in self?.layouts += 1 }
         }
         remaining.alignment = .right
+        volume.exposeAsButton("Adjust Tab Volume")
         slider.isHidden = true
         slider.onChange = { [weak self] v in self?.act(.setVolume(v)) }
         pip.isHidden = true
-        for v in [cover, title, artist, scrubber, elapsed, remaining, pip, close, back, leading, playPause, trailing, volume, slider] as [NSView] {
+        for b in [restMicrophone, restCamera, microphone, camera] { b.isHidden = true }
+        for v in [cover, title, artist, scrubber, elapsed, remaining, pip, close, back, leading, playPause, trailing, volume, microphone, camera, slider] as [NSView] {
             open.addSubview(v)
         }
         open.alphaValue = 0
@@ -154,8 +169,6 @@ final class NowPlayingIslandCardView: NSView, NowPlayingCard {
     }
 
     required init?(coder: NSCoder) { fatalError() }
-
-    @objc private func lineClicked() { act(.show) }
 
     private func act(_ action: NowPlaying.Action) {
         switch action {
@@ -186,6 +199,7 @@ final class NowPlayingIslandCardView: NSView, NowPlayingCard {
             b.tint = colors.foreground
         }
         refreshTransport()
+        refreshCall()
     }
 
     private func refreshLine() {
@@ -200,10 +214,21 @@ final class NowPlayingIslandCardView: NSView, NowPlayingCard {
 
     // MARK: Model
 
+    func setControlGlass(visible: Bool, opacity: CGFloat?) {
+        fill.setControlGlass(visible: visible && model?.call == nil, opacity: opacity)
+    }
+
     func apply(_ m: NowPlayingCardModel) {
-        guard m != model else { return }
+        let change = NowPlayingIsland.change(from: model, to: m)
+        guard change != .none else { return }
         let old = model
         model = m
+        // The poll's read every 2 s moved only the time: the progress row follows, and the colours and the window's
+        // layout stay as they are.
+        guard change == .all else {
+            tick(now: Date().timeIntervalSinceReferenceDate)
+            return
+        }
         let name = NowPlayingIsland.title(m.media, tabTitle: m.title)
         title.stringValue = name
         artist.stringValue = m.media?.artist ?? ""
@@ -222,10 +247,18 @@ final class NowPlayingIslandCardView: NSView, NowPlayingCard {
             volume.setSymbol(symbol, iconSize: 13, help: "Adjust Tab Volume")
         }
         if !slider.isTracking { slider.value = m.volume }
-        pip.isHidden = !m.hasVideo
+        pip.isHidden = !m.hasVideo || m.call != nil
+        // A call swaps the music controls for its microphone and camera, as Arc's call card does (#1054): no
+        // play button at rest, no transport, volume or Picture in Picture open.
+        let call = m.call != nil
+        end.isHidden = call
+        for b in [restMicrophone, restCamera, microphone, camera] { b.isHidden = !call }
+        for b in [leading, playPause, trailing] { b.isHidden = call }
+        if call { drawerOpen = false }
         applyColors()
         tick(now: Date().timeIntervalSinceReferenceDate)
         needsLayout = true
+        applies += 1
     }
 
     /// The tab's icon drawn 16 pt with Yab's 5 pt corners, for the back-to-tab button.
@@ -234,6 +267,21 @@ final class NowPlayingIslandCardView: NSView, NowPlayingCard {
             NSBezierPath(roundedRect: r, xRadius: 5, yRadius: 5).addClip()
             icon.draw(in: r)
             return true
+        }
+    }
+
+    private static let restCallIcon: CGFloat = 12
+    private static let openCallIcon: CGFloat = 18
+
+    /// The call's buttons: a slash while off, dimmed with no tooltip where the page has no handler.
+    private func refreshCall() {
+        guard let call = model?.call else { return }
+        for (b, which, size) in [(restMicrophone, PlayerCall.Button.microphone, Self.restCallIcon), (restCamera, .camera, Self.restCallIcon),
+                                 (microphone, .microphone, Self.openCallIcon), (camera, .camera, Self.openCallIcon)] {
+            b.setSymbol(call.symbol(which), iconSize: size, help: call.help(which))
+            b.colors = colors.buttonColors
+            b.enabled = call.enabled(which)
+            b.tint = call.enabled(which) ? colors.foreground : colors.disabled
         }
     }
 
@@ -255,9 +303,21 @@ final class NowPlayingIslandCardView: NSView, NowPlayingCard {
         show(trailing, transport.trailing, enabled: transport.trailing == .skipAhead || m.hasNext)
     }
 
-    /// The progress row from the clock, moved on to `now` (the tray ticks it while the card is open).
+    /// Whether the open card keeps its progress row's room: the page gives a length, or says it is live (#1666). A page
+    /// with no length to read gets a card without the row, not an empty band over the buttons. A call keeps its card.
+    private var hasProgressRow: Bool { model?.call != nil || model?.clock?.duration != nil }
+
+    /// The open card's height at a width: shorter by the progress row when there is none (#1666).
+    func openHeight(width: CGFloat) -> CGFloat? {
+        CGFloat(NowPlayingIsland.openLayout(width: Double(width), progressRow: hasProgressRow).height)
+    }
+
+    /// The progress row from the clock, moved on to `now` (the tray ticks it while the card is open). A label's new
+    /// text lays out the main window, so a text is set only when it changed, and a running time not at all at rest, where
+    /// the open part is faded out: the poll's read every 2 s would lay the window out for nothing. setOpened sets it.
     func tick(now: TimeInterval) {
-        switch NowPlayingIsland.progress(model?.clock, at: now) {
+        func show(_ s: String, in label: NSTextField) { if label.stringValue != s { label.stringValue = s } }
+        switch model?.call != nil ? .hidden : NowPlayingIsland.progress(model?.clock, at: now) {
         case .hidden:
             scrubber.isHidden = true
             elapsed.isHidden = true
@@ -266,13 +326,14 @@ final class NowPlayingIslandCardView: NSView, NowPlayingCard {
             scrubber.isHidden = true
             elapsed.isHidden = false
             remaining.isHidden = true
-            elapsed.stringValue = "Live"
+            show("Live", in: elapsed)
         case .times(let e, let r, let fraction):
             scrubber.isHidden = false
             elapsed.isHidden = false
             remaining.isHidden = false
-            elapsed.stringValue = e
-            remaining.stringValue = r
+            guard opened else { return }
+            show(e, in: elapsed)
+            show(r, in: remaining)
             scrubber.fraction = fraction
         }
     }
@@ -284,7 +345,9 @@ final class NowPlayingIslandCardView: NSView, NowPlayingCard {
     func setOpened(_ open: Bool, animated: Bool) {
         guard open != opened else { return }
         opened = open
-        guard animated, window != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+        // The times waited at rest (tick): right before the open part comes in.
+        if open { tick(now: Date().timeIntervalSinceReferenceDate) }
+        guard animated, window != nil, !ReduceMotion.isOn else {
             rest.alphaValue = open ? 0 : 1
             self.open.alphaValue = open ? 1 : 0
             return
@@ -302,6 +365,7 @@ final class NowPlayingIslandCardView: NSView, NowPlayingCard {
 
     override func layout() {
         super.layout()
+        layouts += 1
         // Tab height (Discussions #637) changes the row's corner while the card shows.
         if layer?.cornerRadius != M.corner { layer?.cornerRadius = M.corner }
         if fill.frame != bounds { fill.frame = bounds }
@@ -309,7 +373,10 @@ final class NowPlayingIslandCardView: NSView, NowPlayingCard {
         rest.frame = NSRect(x: 0, y: 0, width: w, height: M.collapsedHeight)
         restCover.frame = NSRect(x: M.coverInset, y: M.coverInset, width: M.cover, height: M.cover)
         end.frame = NSRect(x: w - 6 - 22, y: 4, width: 22, height: 22)
-        let lineRight = end.frame.minX - 4
+        let restCall = NowPlayingIsland.restCallCentres(width: Double(w)), rs = CGFloat(NowPlayingIsland.restCallButton)
+        restMicrophone.frame = NSRect(x: CGFloat(restCall.microphone) - rs / 2, y: (M.collapsedHeight - rs) / 2, width: rs, height: rs)
+        restCamera.frame = NSRect(x: CGFloat(restCall.camera) - rs / 2, y: (M.collapsedHeight - rs) / 2, width: rs, height: rs)
+        let lineRight = (model?.call != nil ? restMicrophone.frame.minX : end.frame.minX) - 4
         lineBox.frame = NSRect(x: M.textLeading, y: 0, width: max(0, lineRight - M.textLeading), height: M.collapsedHeight)
         let lh = line.intrinsicContentSize.height
         line.frame = NSRect(x: -SidebarText.inset, y: ((M.collapsedHeight - lh) / 2).rounded(), width: max(lineBox.bounds.width, line.intrinsicContentSize.width) + 4, height: lh)
@@ -326,7 +393,7 @@ final class NowPlayingIslandCardView: NSView, NowPlayingCard {
         // The open card, top down, pinned to the card's bottom with the drawer under the buttons; laid out for
         // its width (NowPlayingIsland.openLayout): narrower than 220 pt the artwork shrinks and Picture in Picture
         // goes under close, and only under 160 pt does the title go under the artwork.
-        let fit = NowPlayingIsland.openLayout(width: Double(w))
+        let fit = NowPlayingIsland.openLayout(width: Double(w), progressRow: hasProgressRow)
         let full = CGFloat(fit.height)
         let drawer = drawerOpen ? NowPlayingIslandMetrics.tray.drawerHeight : 0
         open.frame = NSRect(x: 0, y: 0, width: w, height: full + drawer)
@@ -355,7 +422,7 @@ final class NowPlayingIslandCardView: NSView, NowPlayingCard {
         remaining.frame = NSRect(x: w / 2, y: scrubTop + 20, width: (w - 2 * p) / 2 + SidebarText.inset, height: eh)
         let row = full - M.barRowCentreFromBottom
         back.isHidden = !fit.showsBack
-        volume.isHidden = !fit.showsVolume
+        volume.isHidden = !fit.showsVolume || model?.call != nil
         back.frame = NSRect(x: 10, y: row - 14, width: 28, height: 28)
         volume.frame = NSRect(x: w - 10 - 28, y: row - 14, width: 28, height: 28)
         let size = CGFloat(fit.button)
@@ -363,28 +430,85 @@ final class NowPlayingIslandCardView: NSView, NowPlayingCard {
             let cx = CGFloat(fit.transportCentre) + CGFloat(i - 1) * CGFloat(fit.pitch)
             b.frame = NSRect(x: (cx - size / 2).rounded(), y: (row - size / 2).rounded(), width: size, height: size)
         }
+        let callAt = NowPlayingIsland.callCentres(fit)
+        for (b, cx) in [(microphone, callAt.microphone), (camera, callAt.camera)] {
+            b.frame = NSRect(x: (CGFloat(cx) - size / 2).rounded(), y: (row - size / 2).rounded(), width: size, height: size)
+        }
         if drawerOpen { slider.frame = NSRect(x: 8, y: full + 6.5, width: w - 16, height: 20) }
     }
 
+    // The card takes every click its controls don't, and a press on it can't move the window (#1657): the artist, a plain label
+    // with no click of its own, passed a click on it up past the island, which took nothing, and the tab row behind
+    // the island was selected. The words go back to the tab here, the title's, the artist's and the resting line's alike.
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard frame.contains(point) else { return nil }
+        let (part, view) = part(at: point)
+        return NowPlayingIsland.click(on: part) == .control ? view : self
+    }
+
+    /// The part of the card at `point` (in its superview's coordinates, as hitTest's), and the view AppKit finds there.
+    private func part(at point: NSPoint) -> (part: NowPlayingIsland.Part, view: NSView?) {
         let p = convert(point, from: superview)
         // At rest only the rest row answers; the open card's controls under it are faded out.
-        if !opened, rest.frame.contains(p), !rest.isHidden { return rest.hitTest(convert(p, to: rest.superview)) ?? self }
-        return super.hitTest(point)
+        let hit = !opened && rest.frame.contains(p) && !rest.isHidden ? rest.hitTest(p) : super.hitTest(point)
+        var v = hit
+        while let view = v, view !== self {
+            if view === title { return (.title, hit) }
+            if view === artist { return (.artist, hit) }
+            if view === lineBox { return (.line, hit) }
+            if view is SidebarGlyphButton || view is NowPlayingCoverView || view is NowPlayingIslandEndButton || view === scrubber
+                || view === slider { return (.control, hit) }
+            v = view.superview
+        }
+        return (.background, hit)
+    }
+
+    /// The part the press began on: the release makes its click.
+    private var pressed: NowPlayingIsland.Part?
+    override var mouseDownCanMoveWindow: Bool { false }
+    /// The words take the click that brings Cra forward, as their labels did; on the rest of the card it does nothing.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {
+        pressed = superview.map { part(at: $0.convert(event.locationInWindow, from: nil)).part }
+    }
+    override func mouseUp(with event: NSEvent) {
+        defer { pressed = nil }
+        guard let part = pressed, NowPlayingIsland.click(on: part) == .backToTab,
+              bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        act(.show)
+    }
+
+    /// For cra://debug?nowPlayingHits and nowPlayingClick: the open card's artwork, title, artist and times, and its bottom
+    /// edge under the buttons, in the card's coordinates.
+    var debugSpots: [(String, NSPoint)] {
+        [("cover", NSPoint(x: cover.frame.midX, y: cover.frame.midY)), ("title", NSPoint(x: title.frame.minX + 6, y: title.frame.midY)),
+         ("artist", NSPoint(x: artist.frame.minX + 6, y: artist.frame.midY)),
+         ("times", NSPoint(x: elapsed.frame.minX + 6, y: elapsed.frame.midY))].map { ($0.0, open.convert($0.1, to: self)) }
+            + [("edge", NSPoint(x: bounds.midX, y: 2))]
     }
 
     /// The open card's arrangement for its width: "beside" (the title beside the artwork) or "stacked", the
     /// artwork's size, and "pip-under" when Picture in Picture sits under close.
     private var layoutReadout: String {
-        let fit = NowPlayingIsland.openLayout(width: Double(bounds.width))
+        let fit = NowPlayingIsland.openLayout(width: Double(bounds.width), progressRow: hasProgressRow)
         return "\(fit.stacked ? "stacked" : "beside")/\(Int(fit.cover))\(fit.pipUnderClose ? "/pip-under" : "")"
     }
 
-    /// cra://debug's readout of the card: what it shows and its colour.
+    /// cra://debug's readout of the card: what it shows and its colour, and applies=<n>, its whole updates since the
+    /// last readout, which then counts from 0 again (as MemberCardHover's pictures=): a scenario reads what happened
+    /// between two readouts. A poll's read that moved only the time adds none. times= are the open card's: at rest
+    /// they keep what they showed when it last opened (tick).
     var debugReadout: String {
         let left = transport.leading, right = transport.trailing
-        return "island h=\(Int(frame.height.rounded())) open=\(opened ? 1 : 0) line=\"\(line.stringValue)\" art=\(model?.artwork.map { "\(Int($0.size.width))x\(Int($0.size.height))" } ?? "none") fill=\(colors.fillHex)\(fill.isGlass ? " glass" + (fill.ground == .behindWindow ? "" : "/\(fill.ground.rawValue)") : "") times=\(elapsed.isHidden ? "-" : elapsed.stringValue)/\(remaining.isHidden ? "-" : remaining.stringValue) buttons=\(left)/\(right) layout=\(layoutReadout)"
+        defer { applies = 0 }
+        return "island h=\(Int(frame.height.rounded())) open=\(opened ? 1 : 0) line=\"\(line.stringValue)\" art=\(model?.artwork.map { "\(Int($0.size.width))x\(Int($0.size.height))" } ?? "none") fill=\(colors.fillHex)\(fill.isGlass ? " glass" + (fill.ground == .behindWindow ? "" : "/\(fill.ground.rawValue)") : "") times=\(elapsed.isHidden ? "-" : elapsed.stringValue)/\(remaining.isHidden ? "-" : remaining.stringValue) buttons=\(left)/\(right) layout=\(layoutReadout) call=\(callReadout) applies=\(applies) cover=\(fill.coverReadout)"
+    }
+
+    /// "none", or what the call's buttons show: "mic:on,camera:off", "-dimmed" where the page has no handler.
+    private var callReadout: String {
+        guard let call = model?.call, !microphone.isHidden else { return "none" }
+        func one(_ name: String, _ b: PlayerCall.Button, _ on: Bool) -> String { "\(name):\(on ? "on" : "off")\(call.enabled(b) ? "" : "-dimmed")" }
+        return one("mic", .microphone, call.microphoneOn) + "," + one("camera", .camera, call.cameraOn)
     }
 }
 
@@ -468,8 +592,8 @@ final class NowPlayingIslandEndButton: NSView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        for t in trackingAreas where t.owner === self { removeTrackingArea(t) }
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil))
+        // From the pointer, also when it is already inside (#1546).
+        trackPointer()
     }
 
     override func mouseEntered(with event: NSEvent) { hovering = true }
@@ -545,7 +669,7 @@ final class NowPlayingBarsView: NSView {
 
     private func refreshMotion() {
         let h = bounds.height
-        let still = !playing || window == nil || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let still = !playing || window == nil || ReduceMotion.isOn
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for (i, b) in bars.enumerated() {
@@ -562,6 +686,16 @@ final class NowPlayingBarsView: NSView {
             b.add(a, forKey: "level")
         }
         CATransaction.commit()
+    }
+}
+
+/// The open card's times, which count their layout passes for the card's (`layouts`).
+final class NowPlayingClockLabel: NSTextField {
+    var onLayout: () -> Void = {}
+
+    override func layout() {
+        super.layout()
+        onLayout()
     }
 }
 
@@ -601,5 +735,13 @@ final class NowPlayingIslandScrubber: NSView {
         }
         dragging = nil
         needsDisplay = true
+    }
+}
+
+extension NowPlayingIslandEndButton: PointerHovering {
+    var pointerHovered: Bool { hovering }
+    func pointerHoverChecked(_ inside: Bool) {
+        guard hovering != inside else { return }
+        hovering = inside
     }
 }

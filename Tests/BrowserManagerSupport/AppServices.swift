@@ -1,5 +1,5 @@
 import AppKit
-import CraCEF
+import CraEngine
 
 /// Records each sheet the manager puts up; a test answers it with `answer(_:)` or closes it.
 @MainActor final class AppDialog {
@@ -53,13 +53,23 @@ struct TestItem {
 enum TestRoot { case today }
 @MainActor final class BlockLists {
     static let shared = BlockLists()
+    /// What the lists hide on a host, as a case sets it: the hiding stylesheet and the procedural selectors.
+    var styles: [String: String] = [:]
+    var procedurals: [String: [String]] = [:]
     func isPaused(url: String) -> Bool { false }
-    func style(for host: String) -> String { "" }
-    func procedural(for host: String) -> [String] { [] }
+    /// The pop-ups a case's `$popup` rules stop, by address, and the page each was asked from (PopupFilters).
+    var stoppedPopups: Set<String> = []
+    private(set) var popupOpeners: [String] = []
+    func blocksPopup(url: String, opener: String) -> Bool {
+        popupOpeners.append(opener)
+        return stoppedPopups.contains(url)
+    }
+    func style(for host: String) -> String { styles[host] ?? "" }
+    func procedural(for host: String) -> [String] { procedurals[host] ?? [] }
 }
-/// The filter lists' page scripts (#845): no procedural hiding in the harness.
+/// The filter lists' page scripts (#845): the selectors named, so a case can see which ran.
 @MainActor enum FilterPageScripts {
-    static func proceduralExpression(_ selectors: [String]) -> String? { nil }
+    static func proceduralExpression(_ selectors: [String]) -> String? { "cra-procedural:" + selectors.joined(separator: ",") }
 }
 
 /// CraCore's LinkTabPlacement as the manager names it: its slot is the stub store's, and its order for a page's new
@@ -81,17 +91,29 @@ enum LinkTabPlacement { typealias Slot = SidebarStore.LinkSlot }
         var littleWindowOnOptionCommandClick = false
         /// Settings ▸ Links ▸ a middle click in a split adds a pane (#498), off by default.
         var splitMiddleClickAddsPane = false
-        /// Settings ▸ Links ▸ "Open background tabs below the current tab" (#532), off by default.
-        var backgroundTabsBelowCurrent = false
+        /// Settings ▸ Links ▸ "Open background tabs below the current tab" (#532), on by default.
+        var backgroundTabsBelowCurrent = true
+        /// Settings ▸ Links ▸ "Keep links in pinned folders", off by default.
+        var linksStayInPinnedFolders = false
         /// Settings ▸ Tabs ▸ "New tabs at the top", on by default.
         var newTabsAtTop = true
         /// Settings ▸ Tabs ▸ "Always keep these sites active" (#458), by host; AppSettings matches subdomains.
         var keepActiveHosts: Set<String> = []
         /// Settings ▸ Tabs ▸ "Player with artwork" (Discussion #761): only the island reads what plays.
         var nowPlayingStyle: NowPlayingStyle = .arc
+        /// Settings ▸ Privacy ▸ "Translate with Google" (#1311), off by default.
+        var translateWithGoogle = false
+        /// Settings ▸ Advanced ▸ "Full-screen videos in their own Space" (FullscreenVideoSpaces), off by default.
+        var fullscreenVideosOwnSpace = false
         func keepsActive(url: String) -> Bool { keepActiveHosts.contains(URL(string: url)?.host ?? "") }
         var defaultLinkDestination: LinkDestination = .littleWindowInUse
         var linkRoutes: [LinkRoute] = []
+        /// Settings ▸ Pages ▸ Dark websites and its sites kept light (#1452), by host; AppSettings matches subdomains.
+        var darkenWebsites = false
+        var keptLightHosts: Set<String> = []
+        func keptLightCSS(url: String) -> String {
+            darkenWebsites && keptLightHosts.contains(URL(string: url)?.host ?? "") ? KeptLightPage.css : ""
+        }
     }
     func cookieBannerCSS(item: UUID) -> String? { settings.blockCookieBanners ? "#onetrust-banner-sdk { display: none !important; }" : nil }
     func themeDataCSS(item: UUID, systemDark: Bool) -> String? {
@@ -123,6 +145,10 @@ enum LinkTabPlacement { typealias Slot = SidebarStore.LinkSlot }
     }
     func profileDirectoryName(item: UUID) -> String { "Default" }
     func profileID(item: UUID) -> UUID? { nil }
+    /// A tab's container (#1535): the harness's tabs are in none unless a case puts one in, so Delete browsing data
+    /// clears Cra's history as before.
+    var itemContainers: [UUID: TabContainer] = [:]
+    func container(ofItem id: UUID) -> TabContainer? { itemContainers[id] }
     var itemSpaces: [UUID: UUID] = [:]
     /// Favorites every space shares (#154): as SidebarStore's, one is in the window's space.
     var sharedFavoriteItems: Set<UUID> = []
@@ -149,29 +175,50 @@ enum LinkTabPlacement { typealias Slot = SidebarStore.LinkSlot }
     func rootContainer(of: UUID) -> TestRoot? { nil }
     /// The slot below a link's source tab (#532); CraCore's LinkTabPlacementTests pin where it is.
     struct LinkSlot { let parent: UUID; let index: Int }
-    /// The slots asked for, in order, each answered with `linkSlot` (nil: where new tabs go).
-    var linkSlotRequests: [(source: UUID, afterEarlierLinks: Bool)] = []
+    /// The slots asked for, in order, each answered with `linkSlot` (nil: where new tabs go), with the space whose Today a
+    /// pinned tab's or a favorite's later links line up in.
+    var linkSlotRequests: [(source: UUID, afterEarlierLinks: Bool, space: UUID?)] = []
     var linkSlot: LinkSlot?
     /// Settings ▸ Links ▸ "Group links you ⌘-click" (#999) is off in these tests: no link is grouped.
     func linkGroupSlot(for source: UUID) -> LinkSlot? { nil }
     func linkOpenedUngrouped(_ tab: UUID, from source: UUID) {}
+    /// Settings ▸ Links ▸ "⌥⇧-click opens tab in group": the clicks asked about, in order, each answered with
+    /// `groupLinkClick` (nil: the click stays a Shift-click); CraCore's GroupLinkClickTests pin the rule.
+    var groupLinkClickRequests: [(url: String, source: UUID, clickModifiers: UInt, clickAge: TimeInterval)] = []
+    var groupLinkClick: LinkSlot?
+    func groupLinkClickSlot(_ url: String, from source: UUID, clickModifiers: UInt, clickAge: TimeInterval) -> LinkSlot? {
+        groupLinkClickRequests.append((url, source, clickModifiers, clickAge))
+        return groupLinkClick
+    }
 
-    func linkTabSlot(below source: UUID, afterEarlierLinks: Bool) -> LinkSlot? {
-        linkSlotRequests.append((source, afterEarlierLinks))
+    func linkTabSlot(below source: UUID, afterEarlierLinks: Bool, space: UUID? = nil) -> LinkSlot? {
+        linkSlotRequests.append((source, afterEarlierLinks, space))
         return linkSlot
     }
-    /// The Tidy Tabs group slot (LinkTabPlacement.inTabGroup): the sources asked for, in order, each answered
-    /// with `tabGroupSlot` (nil: the source isn't in a group).
+    /// The Tidy Tabs group slot (LinkTabPlacement.inTabGroup), or on cards where new tabs go in any group (inGroup): the sources
+    /// asked for, in order, each answered with `tabGroupSlot` (nil: the source isn't in a group).
     var tabGroupSlotRequests: [UUID] = []
     var tabGroupSlot: LinkSlot?
     func linkTabGroupSlot(for source: UUID) -> LinkSlot? {
         tabGroupSlotRequests.append(source)
         return tabGroupSlot
     }
-    func updateTab(_ id: UUID, url: String? = nil, title: String? = nil) {
-        if let url { items[id]?.tab?.url = url }
-        if let title { items[id]?.tab?.savedTitle = title }
+    /// Settings ▸ Links ▸ "Keep links in pinned folders": the sources asked for, in order, each answered with
+    /// `pinnedFolderSlot` (nil: the source isn't in a pinned folder); CraCore's LinkTabPlacementTests pin the rule.
+    var pinnedFolderSlotRequests: [UUID] = []
+    var pinnedFolderSlot: LinkSlot?
+    func pinnedFolderLinkSlot(for source: UUID) -> LinkSlot? {
+        pinnedFolderSlotRequests.append(source)
+        return pinnedFolderSlot
     }
+    /// The error page's title a tab's row shows while it shows one (SidebarItem.errorPageTitle), never saved.
+    var errorPageTitles: [UUID: String] = [:]
+    func updateTab(_ id: UUID, url: String? = nil, title: String? = nil, errorPage: Bool = false) {
+        if let url { items[id]?.tab?.url = url }
+        guard let title else { return }
+        if errorPage { errorPageTitles[id] = title } else { errorPageTitles[id] = nil; items[id]?.tab?.savedTitle = title }
+    }
+    func endErrorPage(_ id: UUID) { errorPageTitles[id] = nil }
     func setThemeColor(_ id: UUID, _ hex: String) { items[id]?.tab?.themeColor = hex }
     func setFaviconKey(_ id: UUID, _ key: String) { items[id]?.tab?.faviconKey = key }
     /// The URLs a finished load counted as visits, in order.
@@ -250,15 +297,42 @@ typealias AppSettings = SidebarStore.Settings
     /// The profiles a loaded page brought its shared extensions up to date in (discussion #595), in order.
     var sharedProfiles: [String] = []
     func reconcileShared(profile: String, using browser: CraBrowser? = nil) { sharedProfiles.append(profile) }
+    /// The container folders a loaded page brought the profiles' extensions to (#1535), in order.
+    var containerFolders: [String] = []
+    func reconcileContainer(_ folder: String, using browser: CraBrowser? = nil) { containerFolders.append(folder) }
 }
 enum BrowsingDataClear {
     enum Range { case allTime }
     static func historyRange(messageJSON: String, now: Date) -> Range? { nil }
+    struct WebKitClear {}
+    static func webKitClear(messageJSON: String, now: Date) -> WebKitClear? { nil }
 }
 enum TabSwitcherMetrics { static let thumbnail = NSSize(width: 320, height: 200) }
 enum HitchMonitor { static func mark(_ event: String) {} }
+/// BrowserManager wakes a profile's sleeping filter worker when a page opens (#2145); the harness has no filters.
+enum ChromiumFilterLists { @MainActor static func syncIfNeeded(for browser: CraBrowser) {} }
 /// A committed page lets its own redirect to another app ask once again (#560); no sheets here.
 @MainActor enum AppLinkPrompt { static func pageLoaded(_ browser: CraBrowser) {} }
+@MainActor
+enum MCPPage {
+    private static var blockerStore = MCPBlockerStore<ObjectIdentifier>()
+    static func blocker(of browser: CraBrowser) -> MCPBlocker? { blockerStore.current(for: ObjectIdentifier(browser)) }
+    @discardableResult static func noteBlocker(_ blocker: MCPBlocker, for browser: CraBrowser) -> UUID {
+        blockerStore.set(blocker, for: ObjectIdentifier(browser))
+    }
+    static func finishBlocker(for browser: CraBrowser, token: UUID, state: MCPBlocker.State) {
+        blockerStore.finish(for: ObjectIdentifier(browser), token: token, state: state)
+    }
+    static func clearBlocker(for browser: CraBrowser, token: UUID? = nil) {
+        blockerStore.clear(for: ObjectIdentifier(browser), token: token)
+    }
+    static func didNavigateMainFrame(for browser: CraBrowser) {
+        blockerStore.didNavigate(for: ObjectIdentifier(browser), isMainFrame: true)
+    }
+    static func removeBlocker(for browser: CraBrowser) {
+        blockerStore.remove(for: ObjectIdentifier(browser))
+    }
+}
 enum EmbeddedPages {
     static var viewsByHost: [ObjectIdentifier: [NSView]] = [:]
     static func isHost(_ window: NSWindow) -> Bool { viewsByHost[ObjectIdentifier(window)] != nil }
@@ -292,8 +366,16 @@ final class PictureInPictureChrome {
     var isPlaying = false
     var time: (position: Double, duration: Double) = (0, 0)
     var address = ""
+    /// Whether Chromium's video window is up (#2210): a test puts one up or takes it away.
+    var windowUp = false
     func videoEntered() {}
     func videoLeft() {}
+}
+/// Document Picture in Picture windows on screen (Sources/Cra/UI/PictureInPicture): here none, for the call's log lines.
+final class DocumentPictureInPictureSpring {
+    static let shared = DocumentPictureInPictureSpring()
+    func readout() -> String { "windows=0" }
+    static func windows() -> [NSObject] { [] }
 }
 /// The WebKit page (Sources/Cra/Services/WebKit/WebKitBrowser.swift): here only its type, which
 /// is what PageEngines and BrowserManager decide on.
@@ -309,6 +391,11 @@ final class WebKitBrowser: CraBrowser {
         savedInteractionState = interactionState
         self.resume = resume
     }
+    /// Another tab's video went into Picture in Picture (#1309): how many times this page was asked to take its back.
+    var leftPictureInPicture = 0
+    func leavePictureInPicture() { leftPictureInPicture += 1 }
+    /// The island player's artwork (#2045): the real page fetches it without cookies; here there is nothing to fetch.
+    func fetchArtwork(_ url: URL) async -> Data? { nil }
 }
 /// WebKit's stores (Sources/Cra/Services/WebKit/WebKitStores.swift): here only what was copied in.
 @MainActor
@@ -318,9 +405,5 @@ enum WebKitStores {
         added.append((cookies, profilePath, isIncognito))
         done()
     }
-}
-
-/// The engine Cra runs on (Sources/Cra/App/EngineFramework.swift): the Chromium engine here.
-enum EngineFramework {
-    static let isChromiumEngine = true
+    static func clear(_ clear: BrowsingDataClear.WebKitClear, profilePath: String?) {}
 }

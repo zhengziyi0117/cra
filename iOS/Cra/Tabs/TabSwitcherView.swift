@@ -58,6 +58,12 @@ final class TabSwitcherView: UIView, UIGestureRecognizerDelegate {
     /// before iOS 26). A card that fills the screen stops there, under the bar too, so the page it
     /// becomes is exactly where the card was.
     var pageBottom: CGFloat? { didSet { setNeedsLayout() } }
+    /// The page's view at full size. On a wide screen (the open Duo) the cards take its shape (#1926).
+    var pageSize: CGSize? { didSet { setNeedsLayout() } }
+    /// The page shape the cards take: only on a wide screen; phones and iPads keep their own cards.
+    private var cardPage: CGSize? {
+        MobileScreenClass.of(size: bounds.size, isPad: traitCollection.userInterfaceIdiom == .pad) == .wide ? pageSize : nil
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -238,7 +244,7 @@ final class TabSwitcherView: UIView, UIGestureRecognizerDelegate {
         for (index, card) in cards.enumerated() {
             let relative = CGFloat(index) - position
             let placement = MobileTabCarousel.placement(relative: relative, in: screen, sideInsets: sideInsets,
-                                                        alone: cards.count == 1, centring: centring)
+                                                        alone: cards.count == 1, centring: centring, page: cardPage)
             var frame = placement.frame
             frame = frame.insetBy(dx: frame.width * (1 - placement.scale) / 2, dy: frame.height * (1 - placement.scale) / 2)
             if row.isThrown(card.tabID) {
@@ -332,13 +338,22 @@ final class TabSwitcherView: UIView, UIGestureRecognizerDelegate {
                 layoutCards()
             case .ended, .cancelled:
                 let closes = pan.state == .ended && MobileTabCarousel.closes(translation: translation.y, velocity: velocity.y)
+                // From where it was let go to a screen's height above its place (`layoutCards`).
+                let travel = bounds.height + draggedOffset
                 // The finger lets go of the card now, not when it lands: the next flick can come
                 // before that.
                 draggedCard = nil
                 draggedOffset = 0
                 if let target = heldTarget { startSettling(to: row.resumeIndex(heading: target, position: position), velocity: 0) }
                 heldTarget = nil
-                if closes, row.startThrow(card.tabID) { throwAway(card) } else { settleCards() }
+                if closes, row.startThrow(card.tabID) {
+                    throwAway(card, travel: travel, velocity: velocity.y)
+                } else {
+                    // For a UI test: a card taken up and let go short of closing says so, with how it was let go.
+                    accessibilityValue = String(format: "kept, let go at %.0f pt/s, %.0f pt up, %@", -velocity.y, -translation.y,
+                                                pan.state == .ended ? "ended" : "cancelled")
+                    settleCards()
+                }
             default: break
             }
             return
@@ -352,12 +367,21 @@ final class TabSwitcherView: UIView, UIGestureRecognizerDelegate {
             position = MobileTabCarousel.position(start: dragStart, translation: translation.x, count: cards.count, in: bounds.size, sideInsets: sideInsets)
             layoutCards()
         case .ended, .cancelled:
-            let target = MobileTabCarousel.restingIndex(position: position, velocity: velocity.x, start: dragStart, count: cards.count, in: bounds.size, sideInsets: sideInsets)
-            let speed = MobileTabCarousel.velocity(velocity.x, at: position, count: cards.count, in: bounds.size, sideInsets: sideInsets)
+            var velocity = velocity.x
+            if let speed = Self.letGoSpeed, velocity != 0 { velocity = velocity < 0 ? -speed : speed }
+            let target = MobileTabCarousel.restingIndex(position: position, velocity: velocity, start: dragStart, count: cards.count, in: bounds.size, sideInsets: sideInsets)
+            let speed = MobileTabCarousel.velocity(velocity, at: position, count: cards.count, in: bounds.size, sideInsets: sideInsets)
+            // For a UI test: how fast the row was let go, and where it goes (#1218).
+            accessibilityValue = String(format: "let go at %.0f pt/s, %.2f to %d", velocity, position, target)
             startSettling(to: target, velocity: speed)
         default: break
         }
     }
+
+    /// `-CraLetGoSpeed <points a second>`: a drag along the row is let go at this speed, in its
+    /// own direction. XCUITest's drags leave the finger at 1,750 pt a second at most, short of a
+    /// thumb's flick, which a UI test needs for how far one carries (#1218).
+    private static let letGoSpeed = LaunchOptions.value("CraLetGoSpeed").flatMap(Double.init).map { CGFloat($0) }
 
     /// Lets the row come to rest on card `target`, moving `velocity` cards a second as it starts.
     private func startSettling(to target: Int, velocity: CGFloat) {
@@ -405,15 +429,25 @@ final class TabSwitcherView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    /// Flies a card thrown in `row` off the top, then takes it out of the row by its id: other
-    /// cards thrown meanwhile may have landed first and moved it.
-    private func throwAway(_ card: TabCardView) {
+    /// Flies a card thrown in `row` off the top at Arc Search's speed whatever the swipe's, slowing
+    /// evenly to a stop, opaque (`MobileTabCarousel.throwDuration`, `throwCurve`, #1218), then takes
+    /// it out of the row by its id: other cards thrown meanwhile may have landed first and moved it.
+    private func throwAway(_ card: TabCardView, travel: CGFloat, velocity: CGFloat) {
         UISelectionFeedbackGenerator().selectionChanged()
         let id = card.tabID
-        UIView.animate(withDuration: 0.28, delay: 0, options: [.curveEaseIn, .beginFromCurrentState]) {
+        let duration = MobileTabCarousel.throwDuration(travel: travel)
+        let (c1, c2) = MobileTabCarousel.throwCurve
+        // For a UI test: how fast the last card left (the curve's slope at its start times the
+        // average speed) and whether it faded.
+        accessibilityValue = String(format: "thrown at %.0f pt/s, swiped at %.0f, %@", c1.y / c1.x * travel / max(duration, 0.001),
+                                    -velocity, MobileTabCarousel.thrownCardFades ? "fading" : "opaque")
+        let flight = UIViewPropertyAnimator(duration: duration,
+                                            timingParameters: UICubicTimingParameters(controlPoint1: c1, controlPoint2: c2))
+        flight.addAnimations {
             self.layoutCards()
-            card.alpha = 0
-        } completion: { _ in
+            if MobileTabCarousel.thrownCardFades { card.alpha = 0 }
+        }
+        flight.addCompletion { _ in
             // A row settling after a flick keeps its card and its speed across the gap.
             let heading = self.settle.flatMap { self.row.cards.indices.contains(Int($0.target)) ? self.row.cards[Int($0.target)] : nil }
             let speed = self.settle?.velocity(after: CACurrentMediaTime() - self.settleStart) ?? 0
@@ -433,6 +467,7 @@ final class TabSwitcherView: UIView, UIGestureRecognizerDelegate {
             }
             self.delegate?.tabSwitcher(self, didClose: id)
         }
+        flight.startAnimation()
     }
 }
 

@@ -81,6 +81,33 @@ public enum SettingsSync {
     /// only a placeholder is not applied; Cra asks iCloud to download it and looks again.
     public static func placeholderName(for name: String) -> String { ".\(name).icloud" }
 
+    /// Whether `name`, at the bundle's root, is a copy a file provider made of one of the bundle's four files when two writes
+    /// to it crossed (#1562): OneDrive's `sidebar-<computer>[-n].json`, Dropbox's `sidebar (<computer>'s conflicted copy
+    /// <date>).json`, iCloud Drive's, Finder's or Google Drive's `sidebar 2.json` or `sidebar (1).json`, Syncthing's
+    /// `sidebar.sync-conflict-<…>.json`. Cra never reads one, and a write removes them.
+    public static func isConflictCopy(_ name: String) -> Bool {
+        guard name.hasSuffix(".json"), !name.contains("/") else { return false }
+        let core = name.dropLast(5)
+        for file in [manifestName] + fileNames {
+            let stem = file.dropLast(5)
+            guard core.hasPrefix(stem) else { continue }
+            let rest = core.dropFirst(stem.count)
+            // Something after the mark: `sidebar-.json` or `sidebars.json` is no copy.
+            for mark in ["-", ".sync-conflict-"] where rest.hasPrefix(mark) && rest.count > mark.count { return true }
+            // After a space only what providers write: ` 2`, ` (1)`, ` (… conflicted copy …)`. `settings backup.json`, a
+            // file of the user's in a folder they named Cra, stays.
+            if rest.hasPrefix(" ") {
+                let tail = rest.dropFirst()
+                if !tail.isEmpty, tail.allSatisfy(\.isNumber) { return true }
+                if tail.hasPrefix("("), tail.hasSuffix(")") {
+                    let inner = tail.dropFirst().dropLast()
+                    if !inner.isEmpty, inner.allSatisfy(\.isNumber) || inner.contains("conflicted copy") { return true }
+                }
+            }
+        }
+        return false
+    }
+
     /// The folder of easels, in the bundle as in the data folder: `<id>.json`, and its pictures in `<id>/`.
     public static let easelsName = "Easels"
 
@@ -338,34 +365,51 @@ public extension AppSettings {
     /// (each Mac's own consent) and the one-time prompts and migrations are each Mac's own.
     func forSync() -> AppSettings {
         var s = self
+        s.sendAnonymousData = true
         s.shareUsageStats = false
         s.crashReports = .ask
         s.askedToShare = false
         s.downloadLocations = [:]
         s.hasSeenImportPrompt = false
+        s.introPlayed = false
         s.chromeEngine = AppSettings().chromeEngine
         s.perfRecording = AppSettings.perfRecordingDefault
         s.perfHidesSiteNames = false
         s.toolbarDefaultMigrated = true
         s.newTabButtonDefaultMigrated = true
         s.commandBarScopeMigrated = true
+        s.splitStacksDefaultMigrated = true
+        s.backgroundTabsBelowCurrentDefaultMigrated = true
+        s.littleWindowOnOptionCommandClickDefaultMigrated = true
+        s.warnBeforeQuittingDefaultMigrated = true
         return s
     }
 
     /// Settings from another Mac, with this Mac's own fields kept.
     func applyingSynced(_ remote: AppSettings) -> AppSettings {
         var s = remote
+        s.sendAnonymousData = sendAnonymousData
         s.shareUsageStats = shareUsageStats
         s.crashReports = crashReports
         s.askedToShare = askedToShare
         s.downloadLocations = downloadLocations
         s.hasSeenImportPrompt = hasSeenImportPrompt
+        s.introPlayed = introPlayed
         s.chromeEngine = chromeEngine
         s.perfRecording = perfRecording
         s.perfHidesSiteNames = perfHidesSiteNames
+        // The home page's Default Browser bar is about this Mac (its week's try names an app here), and so is the version
+        // it updated to; the cards and switches sync.
+        s.homePage.defaultBrowserTrial = homePage.defaultBrowserTrial
+        s.homePage.defaultBrowserSnoozedUntil = homePage.defaultBrowserSnoozedUntil
+        s.homePage.whatsNewVersion = homePage.whatsNewVersion
         s.toolbarDefaultMigrated = true
         s.newTabButtonDefaultMigrated = true
         s.commandBarScopeMigrated = true
+        s.splitStacksDefaultMigrated = true
+        s.backgroundTabsBelowCurrentDefaultMigrated = true
+        s.littleWindowOnOptionCommandClickDefaultMigrated = true
+        s.warnBeforeQuittingDefaultMigrated = true
         return s
     }
 }
@@ -376,6 +420,42 @@ extension SettingsSync {
     /// How long after the last change here this Mac writes its bundle. The 30-second look stays, for
     /// the other Mac's bundles and as the fallback; a change made here no longer waits for it (#598).
     public static let writeSoonDelay: TimeInterval = 3
+
+    /// Whether a look writes what changed here since this Mac's last write (#1707). A look the folder watcher or
+    /// iCloud's metadata query asked for, which found this Mac's own bundle there, saw this Mac's own write (or iCloud
+    /// uploading it): writing again from it fed the watcher back, so a page that keeps changing its title rewrote the
+    /// whole bundle every 2 s and iCloud never finished uploading. What changed here goes up from the write soon after
+    /// a change, or from the 30-second look. A look that found another Mac's bundle writes, so a merge that kept a
+    /// change made here goes up with it.
+    public static func writesLocalChanges(afterFolderChange: Bool, folderHoldsOwnBundle: Bool) -> Bool {
+        !(afterFolderChange && folderHoldsOwnBundle)
+    }
+}
+
+// MARK: How often the poller looks (#2224)
+
+/// How often sync looks at its folder, or runs a CloudKit round, besides when the folder's watcher, iCloud's metadata
+/// query or CloudKit's push asks it to: a provider may change a file without telling. Every 30 seconds for as long as Cra
+/// ran was 120 wake-ups an hour behind other apps too, most finding nothing (#2224). There those others still bring other
+/// Macs' changes in, and a change made here is still written a few seconds after it (#598), so the poller looks every 5
+/// minutes, and coming forward once right away.
+public struct SyncPollPace: Equatable, Sendable {
+    public static let active: TimeInterval = 30
+    public static let background: TimeInterval = 300
+
+    public private(set) var appIsActive: Bool
+
+    public init(appIsActive: Bool = true) {
+        self.appIsActive = appIsActive
+    }
+
+    public var interval: TimeInterval { appIsActive ? Self.active : Self.background }
+
+    /// Cra came forward or went behind other apps. Returns whether the poller looks right away: only coming forward.
+    public mutating func appBecame(active: Bool) -> Bool {
+        defer { appIsActive = active }
+        return active && !appIsActive
+    }
 }
 
 extension SidebarDocument {
@@ -394,7 +474,9 @@ extension SidebarDocument {
                 s.timeLastActiveAt = nil
                 s.focusTabID = nil
                 doc.items[i].data = .split(s)
-            case .folder, .container: break
+            case .folder:
+                doc.items[i].liveFolder?.lastFetch = nil
+            case .container: break
             }
         }
         return doc
@@ -411,4 +493,16 @@ public enum SyncEaselChoice: Equatable, Sendable {
     case hold
     /// No bundle held it, so no Mac merges against it and leaving it out deletes nothing.
     case leaveOut
+}
+
+/// The line under Settings ▸ Sync's "Sync with iCloud" switch when the switch can't turn on.
+public enum ICloudSyncUnavailable {
+    /// `hasIdentity` is whether macOS gives Cra an iCloud identity (`ubiquityIdentityToken`). It
+    /// gives none when nobody is signed in and also when iCloud Drive is off, and Cra can't tell
+    /// the two apart, so the line names both (#1167).
+    public static func reason(hasIdentity: Bool) -> String {
+        hasIdentity
+            ? "This build of Cra cannot use iCloud. The signed release can."
+            : "Sign in to iCloud and turn on iCloud Drive in System Settings to sync this way."
+    }
 }

@@ -21,7 +21,6 @@ final class TabSwitcherIconTests: BrowserTestCase {
         app.buttons["bar-tabs"].tap()
         let found = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'tab-card-'"))
         XCTAssertTrue(found.firstMatch.waitForExistence(timeout: 10))
-        sleep(1)
         keep("card-titles")
         let cards = found.allElementsBoundByIndex.sorted { $0.frame.minX < $1.frame.minX }
         XCTAssertEqual(cards.count, 3)
@@ -45,7 +44,6 @@ final class TabSwitcherIconTests: BrowserTestCase {
         app.buttons["bar-tabs"].tap()
         let card = app.buttons["tab-card-0"]
         XCTAssertTrue(card.waitForExistence(timeout: 10))
-        sleep(1)
         keep("lone-card")
         let screen = app.windows.firstMatch.frame
         XCTAssertEqual(card.frame.midX, screen.midX, accuracy: 2, "the lone card is centred: \(card.frame) in \(screen)")
@@ -63,7 +61,7 @@ final class TabSwitcherIconTests: BrowserTestCase {
         app.buttons["bar-tabs"].tap()
         let first = app.buttons["tab-card-0"], second = app.buttons["tab-card-1"], newest = app.buttons["tab-card-2"]
         XCTAssertTrue(newest.waitForExistence(timeout: 10))
-        sleep(1)
+        settle(newest)
         let screen = app.windows.firstMatch.frame
         let screenClass = MobileScreenClass.of(size: screen.size, isPad: UIDevice.current.userInterfaceIdiom == .pad)
         // Side insets are zero because the test measures against the window, as before.
@@ -88,7 +86,7 @@ final class TabSwitcherIconTests: BrowserTestCase {
         app.buttons["bar-tabs"].tap()
         let first = app.buttons["tab-card-0"], newest = app.buttons["tab-card-1"]
         XCTAssertTrue(newest.waitForExistence(timeout: 10))
-        sleep(1)
+        settle(newest)
         let screen = app.windows.firstMatch.frame
         // The row opens on the card left of the page: the first tab.
         XCTAssertEqual(first.frame.midX, screen.midX, accuracy: 2, "the first card is centred: \(first.frame) in \(screen)")
@@ -124,6 +122,39 @@ final class TabSwitcherIconTests: BrowserTestCase {
         }
     }
 
+    /// A fast flick from a third of the way in carries the row several cards, as Arc Search's
+    /// carries 5–6: Cra's coasted a tenth of a second at any speed, so it went one or two (#1218).
+    /// XCUITest can't let go faster than 1,750 pt a second, so the real drag is let go at a
+    /// thumb's 4,000 (`-CraLetGoSpeed`).
+    // promise: #1218
+    func testAFastFlickCarriesSeveralCards() {
+        let titles = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel"]
+        launch(["-CraOpenURL", Self.page(titles[0]), "-CraSearch", "NO", "-CraReadCardTitles", "YES", "-CraLetGoSpeed", "4000"])
+        waitForPage(titles[0])
+        for title in titles.dropFirst() { openTab(title) }
+        app.buttons["bar-tabs"].tap()
+        let cards = (0..<8).map { app.buttons["tab-card-\($0)"] }
+        XCTAssertTrue(cards[7].waitForExistence(timeout: 10))
+        // The row opens on the card left of the page.
+        waitForTheRow(toRestOn: 6, of: cards)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.33, dy: 0.5))
+            .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.62, dy: 0.5)),
+                   withVelocity: .fast, thenHoldForDuration: 0)
+        var resting: Int?
+        let rests = NSPredicate { _, _ in
+            let values = cards.map { $0.value as? String ?? "" }
+            let titled = values.indices.filter { values[$0].hasPrefix("title to") }
+            guard titled.count == 1, !values[titled[0]].hasSuffix("moving") else { return false }
+            resting = titled[0]
+            return true
+        }
+        sleep(1)
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: rests, object: nil)], timeout: 10), .completed)
+        keep("fast-flick")
+        let letGo = app.otherElements["tab-switcher"].value as? String ?? ""
+        XCTAssertLessThanOrEqual(resting ?? 6, 2, "a fast flick carries at least four cards: it rested on \(resting.map(String.init) ?? "none"), \(letGo)")
+    }
+
     /// Waits for the row to stop moving with `index` the only titled card.
     private func waitForTheRow(toRestOn index: Int, of cards: [XCUIElement], file: StaticString = #filePath, line: UInt = #line) {
         let rests = NSPredicate { _, _ in
@@ -157,7 +188,6 @@ final class TabSwitcherIconTests: BrowserTestCase {
         app.buttons["bar-tabs"].tap()
         let card = app.buttons["tab-card-0"]
         XCTAssertTrue(card.waitForExistence(timeout: 10))
-        sleep(1)
         keep("icon-shapes")
         guard let shot = capture()?.image else {
             throw XCTSkip("XCTest screen capture is blank on this display; the pixel check cannot judge Cra here")

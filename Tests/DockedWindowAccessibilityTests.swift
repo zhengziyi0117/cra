@@ -33,7 +33,9 @@ enum DockedWindowAccessibilityTests {
         movingADockedWindowMovesTheBrowser(browser: browser, page: page)
         detachedWindowIsAWindowAgain(browser: browser, page: page, deep: deep)
         attachingNoWindowIsHarmless(browser: browser)
+        attachThatThrowsIsCaught(browser: browser)
         unseenWindowIsNoWindowManagersWindow()
+        focusedWindowCanBePictureInPicture()
 
         print("Docked window accessibility: \(checks) checks passed")
     }
@@ -127,6 +129,36 @@ enum DockedWindowAccessibilityTests {
         expect((browser.childWindows?.count ?? 0) == before, "attaching no window leaves the children as they were")
     }
 
+    // promise: crash-child-window-attach-exception
+    /// AppKit orders the parent's whole group again on every addChildWindow, and on macOS 27.0 a sheet's remote view
+    /// threw there: the exception left the attach and Cra quit (the ⌘T bar's shadow going on, a 0.1.65 report). The
+    /// patched addChildWindow catches it for every caller: the child is the parent's but not on screen, the next attach
+    /// shows its window, and craAttachChildWindow still answers what was thrown.
+    @MainActor
+    private static func attachThatThrowsIsCaught(browser: NSWindow) {
+        DockedWindowAccessibility.debugAttachThrows(1)
+        let thrown = window(NSPanel.self, style: [.borderless])
+        thrown.orderOut(nil)
+        browser.addChildWindow(thrown, ordered: .above)
+        expect(thrown.parent === browser, "a throwing attach still makes the child the parent's")
+        expect(!thrown.isVisible, "a throwing attach leaves the child off screen")
+
+        let next = window(NSPanel.self, style: [.borderless])
+        next.orderOut(nil)
+        browser.addChildWindow(next, ordered: .above)
+        expect(next.parent === browser && next.isVisible, "the next attach shows its window")
+
+        DockedWindowAccessibility.debugAttachThrows(1)
+        let tip = window(NSPanel.self, style: [.borderless])
+        tip.orderOut(nil)
+        let answer = craAttachChildWindow(browser, tip, ordered: .above)
+        expect(answer?.contains("attachThrows") == true, "craAttachChildWindow answers the throw the patch caught")
+        expect(!tip.isVisible, "craAttachChildWindow doesn't order a child in after a caught throw")
+        expect(craAttachChildWindow(browser, tip, ordered: .above) == nil && tip.isVisible, "attaching it again shows it")
+        DockedWindowAccessibility.debugAttachThrows(0)
+        for w in [thrown, next, tip] { browser.removeChildWindow(w); w.orderOut(nil) }
+    }
+
     // promise: #1008
     /// Chrome's window for a page's DevTools stays on screen at alpha 0 once Cra has its frontend, on no parent. It
     /// answered as an AXDialog, so yabai took it for a window and set its opacity (normal_window_opacity 0.90) through
@@ -153,6 +185,24 @@ enum DockedWindowAccessibilityTests {
         devTools.alphaValue = 1
         devTools.ignoresMouseEvents = false
         expect(value(devTools, .subrole) as? String == appKit, "shown again (Chrome's own DevTools window) it is a window again")
+    }
+
+    /// AeroSpace follows the focused window of the app that comes forward. A press on Picture in Picture's window brings
+    /// Cra forward (#741) with its browser window still AppKit's focused one, on another workspace, and AeroSpace took
+    /// the user there. While Cra is in front for that window only, the app names the override's window as focused, asked
+    /// either way; with none, AppKit's answer holds.
+    @MainActor
+    private static func focusedWindowCanBePictureInPicture() {
+        let pip = window(NSPanel.self, style: [.borderless, .nonactivatingPanel])
+        let appKit = value(NSApp, .focusedWindow) as AnyObject?
+        DockedWindowAccessibility.focusedWindowOverride = { pip }
+        expect(value(NSApp, .focusedWindow) as AnyObject? === pip, "asked by name, the focused window is the override's")
+        expect(NSApp.accessibilityFocusedWindow() as AnyObject? === pip, "and its getter says the same")
+        expect(!(value(NSApp, .mainWindow) as AnyObject? === pip), "the main window stays AppKit's")
+        DockedWindowAccessibility.focusedWindowOverride = { nil }
+        expect(value(NSApp, .focusedWindow) as AnyObject? === appKit, "with no window from the override, AppKit's answer holds")
+        DockedWindowAccessibility.focusedWindowOverride = nil
+        pip.orderOut(nil)
     }
 
     @MainActor

@@ -1,9 +1,9 @@
 # Chromium engine: Cra on Chrome's own framework, without CEF
 
-Decided 13 Nov 2026. Cra moves from CEF to Chrome's own `//chrome:chrome_framework` with a thin layer of Cra's own
-code linked in. The Swift app and CraCore don't change: the layer is a second implementation of the bridge in
-`Sources/CraCEF/include/CraCEF.h`, in its own app build, and Cra switches over in one go once it does everything the
-CEF one does.
+Decided 13 Nov 2026, merged 15 Nov. Cra runs on Chrome's own `//chrome:chrome_framework` with a thin layer of Cra's
+own code linked in. The Swift app and CraCore drive it through the bridge in `Sources/CraEngine/include/CraEngine.h`,
+which the layer implements. Until the switch CEF implemented the same bridge; CEF builds were removed on 17 Dec 2026
+(#1793). Why, Steps and Before the switch ships are the plan as it was made; Status is the record.
 
 ## Why
 
@@ -24,11 +24,11 @@ CEF one does.
 - **The layer** (`engine/chromium/cra/`, copied into the tree as `//cra`): a `ChromeMainDelegate` and
   `ChromeContentBrowserClient` of Cra's own, the bridge's Objective-C classes, exported from the framework.
   `chrome/app/chrome_main.cc` takes Cra's delegate through one hook.
-- **Patches** (`engine/chromium/patches/`): the ones in `scripts/cef-patches` that change Chrome's own code come
-  along (extensions, fingerprinting, translate, keychain, freezing, live connections, spare pages, ...); the ones that
-  fix CEF become the layer's own code. Google's background services go with ungoogled-chromium's patches (BSD,
-  taken one by one); never Helium's (GPL-3.0; Cra is MIT). Chrome's security updaters stay on: CRLSet, PKI
-  metadata, Safe Browsing lists.
+- **Patches** (`engine/chromium/patches/`, applied in `series` order): Cra's changes to Chrome's own code
+  (extensions, fingerprinting, translate, keychain, freezing, live connections, spare pages, ...). The first were
+  ported from Cra's CEF patches; the ones that fixed CEF itself became the layer's own code. Google's background
+  services go with ungoogled-chromium's patches (BSD, taken one by one); never Helium's (GPL-3.0; Cra is MIT).
+  Chrome's security updaters stay on: CRLSet, PKI metadata, Safe Browsing lists.
 - **The hidden Browser's elements**: Chrome's views for a Browser are never seen, so Chrome's element tracker may
   not find them (its `BrowserView`, its toolbar's buttons). Chrome code that `CHECK`s it found one crashes Cra: Clear
   browsing data's Cancel did in 0.1.50 (`cra-browser-element-checks.patch`, scenario `clear-browsing-data-cancel`).
@@ -46,27 +46,26 @@ CEF one does.
 3. **The bridge**, method by method, in the order the scenarios need them: page lifecycle and navigation, popups and
    new tabs, keys and focus, downloads, permissions, DevTools, find, Picture in Picture, extensions, spare pages,
    agent pages, profiles and incognito, prefs and secure DNS, the browser DevTools pipe.
-4. **Switch**: `scripts/test.sh`, every scenario and `Tests/promises.lock` on the new build, then `scripts/perf`
+4. **Switch**: `scripts/test.sh`, every scenario and `Tests/promises/` on the new build, then `scripts/perf`
    against the CEF build, then the release.
 
 ## Start-up (step 3's first piece)
 
-CEF let Cra drive Chromium: `CraCEFRuntime.initialize…` started it and `runMessageLoop` ran the loop. In Chrome's
+CEF let Cra drive Chromium: `CraEngineRuntime.initialize…` started it and `runMessageLoop` ran the loop. In Chrome's
 framework `ChromeMain` owns the whole run, start to quit. So:
 
 - `Sources/Cra/App/main.swift` keeps its order. The part after `initialize…` (Chromium's handlers, the perf
-  recorder, `bootstrapIfNeeded`) moves into a block the bridge runs once Chromium is ready, and `runMessageLoop`
-  becomes `CraEngineMain`, which returns at quit; the CEF bridge runs the same block at once, so both engines take
-  the same main.swift.
+  recorder, `bootstrapIfNeeded`) moves into a block the bridge runs once Chromium is ready (`whenReady:`), and
+  `runMessageLoop` runs `CraEngineMain`, which returns at quit.
 - `CraApplication` subclasses Chrome's `BrowserCrApplication` and exists before `ChromeMain`, so Chrome uses it.
 - Chrome's `AppController` (NSApp's delegate) and main menu must not replace Cra's `AppDelegate` and menus: a hook
   in `ChromeBrowserMainPartsMac` skips them when Cra's parts are present.
 - The bridge's Objective-C classes live in the framework (`//cra`), exported in `framework.exports`; the SwiftPM
-  `CraCEF` target keeps `include/CraCEF.h` and, for this engine, only links Chrome's framework.
+  `CraEngine` target keeps `include/CraEngine.h` and only links Chrome's framework.
 
 ## Waiting on the bridge
 
-Fixes that need a signal CEF doesn't give Cra. Each is part of switching over, with its test.
+Fixes that needed a signal CEF didn't give Cra, made as part of switching over, each with its test.
 
 - **The sidebar player follows the media session (#411's follow-up), done on this branch 13 Nov 2026.** Arc's
   card holds the media session's status. The layer's `MediaSessionWatch` sends Chromium's `MediaSessionInfo`
@@ -80,9 +79,9 @@ Fixes that need a signal CEF doesn't give Cra. Each is part of switching over, w
     (`MediaSessionImpl::AddPlayer` clears its players), so the inactive state after a ding never removes a
     paused card.
 
-  On CEF and on WebKit pages the player still follows the audible state. Tests, locked to #411:
+  On WebKit pages the player still follows the audible state. Tests, locked to #411:
   `PlayerCardSessionTests`, the harness's `nowPlayingFollowsMediaSessionCase` and the scenario
-  `player-follows-session`, which runs only on the new engine (on CEF the ended card stays).
+  `player-follows-session`.
   Known difference from a plain reading of the issue: a page whose media session sets `playbackState`
   (YouTube) stays controllable through a ding, so its paused card shows playing during the ding, as Chrome's
   own media controls do.
@@ -132,8 +131,9 @@ What the scenarios can't reach, checked by hand on a release build (`scripts/rel
 
 **15 Nov 2026: merged into main** (engine-158.0.8127.37-8), not yet released. Nothing left before the release but
 Victor's call: a real Intel Mac and the Touch ID passkey check are skipped (his call; Intel users report). The numbers the switch made worse (tab
-switch, idle CPU, idle wakeups: "Speed, 14 Nov" below) are fixed ("15 Nov, -7"). A CEF build is still
-`CRA_ENGINE=cef scripts/build.sh`.
+switch, idle CPU, idle wakeups: "Speed, 14 Nov" below) are fixed ("15 Nov, -7"). CEF builds
+(`CRA_ENGINE=cef`, `Sources/CraCEF/CraCEF.mm`, the CEF helper, `scripts/cef-patches` and the CEF scripts) were removed
+on 17 Dec 2026 (#1793); the history below names them as they were.
 
 - 13 Nov 2026: decided; CEF 158 not built.
 - 13 Nov 2026, step 1 done, **go**. `engine/spike.sh` on Chromium 156.0.8078.96 (`out/Chrome_arm64`, the CEF tree with
@@ -169,7 +169,7 @@ switch, idle CPU, idle wakeups: "Speed, 14 Nov" below) are fixed ("15 Nov, -7").
   Cra) with the bridge, `engine/chromium/cra/bridge.mm`, inside Chrome's framework; `CRA_APP=… scripts/scenario.sh`
   runs scenarios on it. A framework relink after a change to the layer takes ~2 min.
   - Start-up: Cra makes NSApp (`CraApplication`, a `BrowserCrApplication`), its delegate and menus, then
-    `runMessageLoop` runs `ChromeMain`; `+[CraCEFRuntime whenReady:]` runs main.swift's after-start part in
+    `runMessageLoop` runs `ChromeMain`; `+[CraEngineRuntime whenReady:]` runs main.swift's after-start part in
     `PostBrowserStart`. Chrome skips its AppController and main menu (`cra::g_embedder_owns_app`), the bridge holds
     the keep-alive AppController would, and quitting is Chrome's `CloseAllBrowsersAndQuit`.
   - Pages: a hidden Browser per profile holds them as background tabs behind a blank active one, so Chrome never
@@ -181,7 +181,7 @@ switch, idle CPU, idle wakeups: "Speed, 14 Nov" below) are fixed ("15 Nov, -7").
     a plain `makeKeyWindow` doesn't in an inactive app), sleep-tabs (tab sleep not in the bridge yet).
   - Next: the methods the scenarios need, in the order of step 3; extensions see a blank active tab until Cra's
     selected page is Chrome's active tab without Chrome taking its view.
-- 13 Nov 2026, evening: the bridge covers most of CraCEF.h. On top of start-up and pages: each page's DevTools
+- 13 Nov 2026, evening: the bridge covers most of CraEngine.h. On top of start-up and pages: each page's DevTools
   protocol session with Cra.* (freezing, discard, history, translate, automatic PiP, spare, side panel), the
   browser DevTools pipe, the CEF bridge's switches and features, keys (Cra's shortcuts before and after the page,
   never Chrome's), favicons, theme and background colours, find, zoom, SSL status, element fullscreen and the
@@ -428,7 +428,7 @@ switch, idle CPU, idle wakeups: "Speed, 14 Nov" below) are fixed ("15 Nov, -7").
   removed iframe's realm while its V8 context lives, and SharedArrayBuffers still aren't shared from it. Scenario
   `userscript-detached-event-detail` (on -26: `details live null`).
 - 2 Dec 2026: **engine-159.0.8154.45-28**, a call's automatic Picture in Picture stays up after a space switch (#1044).
-  With Settings ▸ Advanced ▸ "Also when you switch to another space" on, Google Meet's window opened and Chrome closed
+  With Settings ▸ Tabs & Links ▸ Behavior ▸ "Also when you switch to another space" on, Google Meet's window opened and Chrome closed
   it again 10–25 ms later: `AutoPictureInPictureTabHelper::MediaPictureInPictureChanged` shuts an automatic window
   whose tab is still active and visible, and on a switch to an empty space or to another profile's space nothing else
   became the active tab of the call's Chrome window. `auto-pip-tab-hidden.patch` now marks the tab hidden from
@@ -481,3 +481,136 @@ switch, idle CPU, idle wakeups: "Speed, 14 Nov" below) are fixed ("15 Nov, -7").
   (`PageSession::LostItsPage`), and after a prerendered page is shown it puts Cra's page scripts on again. Cra's session
   keeps Chrome from prerendering in its tabs, so scenario `page-session-host-disconnected` disconnects the host
   through `cra://debug?pageSession=disconnect` and enables Page from a new client there: signal 11 without the fix.
+- 3 Dec 2026: **engine-159.0.8154.74-8**, a page keeps taking keys, clicks and scrolling after an input event it can't
+  read (#1173). Blink refuses a DispatchEvent whose event has a position that is not a finite number (gfx::PointF's
+  reader) or a type that is no key, mouse, wheel, gesture or touch, and the renderer then drops the widget's
+  WidgetInputHandler pipe for good: the page paints, takes no input, and ⌘R, which goes to the page first, never
+  comes back to the menu. Reported coming back to a Google Doc with ⌘Tab ("Message 10 rejected by interface
+  blink.mojom.WidgetInputHandler" in chromium.log). `cra-input-unreadable-events.patch` drops such an event in
+  `InputRouterImpl::FilterAndSendWebInputEvent`, answered as if the page had no handler for it, and logs it; the Mac
+  event builder logs the NSEvent and the page view's ancestors when it makes a position that is not a number, so the
+  next report says where the event came from. Scenario `page-input-unreadable-event` hands the page view a mouse
+  exit at a NaN point through `cra://debug?pageUnreadableMouse`: typing stops reaching the page on -7, passes on -8.
+- 4 Dec 2026: **engine-159.0.8154.74-9**, no window of Chrome's find bar at the display's corner (#1108). Cra's Find
+  runs the find session of the page in front, a tab of the profile's never-shown Browser, and Chrome builds its own
+  find bar for a Browser when a tab comes in while the active tab's session runs (`Browser::OnTabStripModelChanged`):
+  Live Calendar's hidden page every five minutes, a link opened in a new tab. Its `FindBarHost` is a 1×1 window, a
+  child of the page host, that a resize left at the primary display's top-left corner, so Exposé and Mission Control
+  outlined the whole window group from there. `cra-find-bar-hosted-page.patch` skips it for a page that carries
+  `views::CraHostedPageKey`. Scenario `find-hidden-page-no-chrome-find-bar` (Find, a resize, `hiddenPageScript`):
+  Chrome's window is on screen at (0,1116) 1×1 on -8, none on -9.
+- 8 Dec 2026: **engine-159.0.8154.74-23**, answering an iframe's alert after its page removed the iframe no longer
+  crashes Cra (crash-dialog-closed-frame-gone). `WebContentsImpl::OnDialogClosed` tells every enabled DevTools
+  `PageHandler` the dialog closed with `rfh->devtools_frame_token()`, but `rfh` is looked up by id then and is null
+  once the frame that asked is gone. A navigation cancels a page's dialogs; a removed cross-site iframe doesn't, so its
+  sheet stays up until the user answers it. Cra enables DevTools' Page domain on its own for its document-start
+  scripts, so no DevTools window is needed. `cra-dialog-closed-frame-gone.patch` binds the frame's token when the
+  dialog opens and hands DevTools that. Scenario `dialog-closed-frame-gone` (a cross-site iframe's alert, the parent
+  removes the iframe, OK): signal 11 at 0x1450 on -21, passes on -23. -23 also carries
+  `cra-notifications-modern-client.patch` (#1310): page banners from the browser's process through
+  UNUserNotificationCenter, behind the CraModernNotifications feature, off unless Cra enables it.
+- 11 Dec 2026: **engine-159.0.8154.74-29**, a tab whose page went loads its page from the server when it's shown
+  again, as Arc's tabs show the current page (#1533). A tab's saved back and forward list given back after a relaunch,
+  a reopen or an unload (`Cra.restoreHistory`, `RestoreType::kRestored`) loaded as a `RESTORE` navigation, and a page
+  kept through a discard (`Cra.load`) as `HISTORY_DIFFERENT_DOCUMENT`: both with `LOAD_SKIP_CACHE_VALIDATION`, so a
+  sidebar tab showed what its page had when it went until ⌘R. `cra-returning-page-loads-fresh.patch` marks the entry
+  that `NavigationController::LoadIfNecessary` loads (the controller's `needs_reload_`), and its main-frame request
+  validates the cache instead, keeping the entry's page state (a reload would drop the scroll position, #273). Back and
+  forward still take the cache; a form post's page still comes from the cache only. Scenario `restored-tab-loads-fresh`
+  (/fresh, no-cache, titled with the server's count): "fresh 1" after sleep and after relaunch on -28, "fresh 2" and
+  "fresh 3" with the scroll position kept on -29.
+- 16 Dec 2026: **engine-159.0.8154.108-1**, Chrome 159.0.8154.108 for the security fixes of Chrome stable's 15 Dec
+  update (236 CVEs, 11 critical; #1784), a newer build on the same branch, so the checkout was reused. Two of the three
+  carried CVE patches are in the tag and are gone (`blink-webxr-swap-chain-uaf.patch`,
+  `blink-replaced-selection-resource-subtree.patch`); `blink-xr-camera-update-uaf.patch` (CVE-2026-141848) still isn't
+  on 159's branch and stays. `cra-cast-dialog.patch` moved with Chrome's change to `CastDialogCoordinator::Show`, which
+  now returns whether the dialog is still up: `ShowDialogCentered` passes Cra's parent window into the call Chrome now
+  wraps in an `if`. Every other patch applied unchanged. `scripts/check-engine-update.sh --check` passes.
+- 17 Dec 2026: **engine -7** (#1768, Victor: "Rebrand it to Cra, and hide settings that conflict").
+  - Chromium's product strings say Cra (`rebrand_strings.py`, run by `apply-patches.py` on its scratch copies of
+    `chrome/app/chromium_strings.grd`, `settings_chromium_strings.grdp`, `components/components_chromium_strings.grd`
+    and their 162 .xtb files): chrome://settings/help is About Cra, "Copyright 2026 The Cra Authors", and its license
+    line still links the Chromium project ("Cra is made possible by the Chromium open source project…"). ChromiumOS
+    keeps its name. The trap: grit finds a translation by an id fingerprinted from the English text, so changing the
+    English alone would have put every language back to English; the .xtb ids are rewritten with grit's own ids from
+    before and after. On Chrome's files 692 of chromium_strings' 1036 messages and 20 of components' 23 change id; in
+    da, de, ja, fi, sv, ru and zh-CN all 945 and 23 translated messages still find their translation. The name is
+    replaced inside translated words too (Danish "Chromiums" → "Cras", Finnish "Tietoja Chromiumista" → "Tietoja
+    Craista"), since leaving them kept the old name on Finnish's About page. Scenario `chromium-about-cra-danish`.
+  - The product logo (chrome://theme/current-channel-logo, IDR_PRODUCT_LOGO_16/32 and the unscaled 16–256) is Cra's
+    icon from resources/AppIcon.icns (`branding/theme`, copied by apply.sh), without the eXIf chunk sips writes, which
+    grit drops, so what chrome://theme serves is the committed file byte for byte.
+  - `settings-cra-owns.patch` hides the chrome://settings rows Cra's own Settings control: Warn before quitting, the
+    Default browser page, the default search engine row, Always use secure connections (Cra writes both HTTPS-First
+    prefs from its switch at every profile load), Use secure DNS, the download location and Ask where to save (and so
+    the Downloads page), and Spell check. Memory Saver stays: Cra's tab sleeping neither reads nor writes it, and its
+    "Always keep these sites active" list is Cra's own (#458). Scenario `chromium-settings-cra-owns`.
+  - `apply-patches.py` reads Chrome's copies with one `git cat-file --batch`: a `git show` a file took 0.2 s in this
+    checkout, 97 s for the series and the translations, now 7 s.
+- 17 Dec 2026: **engine-159.0.8154.108-8**, two crash fixes. `cra-accessibility-selection-no-node.patch`: an
+  assistive app that sets a text range as a role=tab element's value (`-[AXPlatformNodeCocoa setAccessibilityValue:]`
+  turns a tab's value into `kSetSelection`) sends a selection that names no node, and
+  `BrowserAccessibility::AccessibilityPerformAction` read the missing node as a leaf (a 1.0.0 crash report); such a
+  selection now selects nothing. `cra-helper-framework-gone.patch`: a helper started while Cra.app is being replaced
+  runs from a versioned framework whose folder has lost its files, and stopped on Chrome's checks on its bundle
+  (`SetOverrideFrameworkBundlePath`) or ICU data (`InitializeICU`), helper crash reports on 1.0.1's release day.
+  `ChromeMain` now returns `CHROME_RESULT_CODE_MISSING_DATA` first when a child process's
+  `Versions/<v>/Resources/icudtl.dat` is gone. Scenarios `accessibility-tab-set-selection` (SIGSEGV on -6) and
+  `helper-framework-gone` (both renderer helpers on SIGTRAP on -6) pass on -8.
+- 18 Dec 2026: **engine-159.0.8154.113-1**, Chrome 159.0.8154.113 for the security fixes of Chrome stable's 17 Dec
+  update (16 CVEs, CVE-2026-155242 critical; #1925), a newer build on the same branch, so the checkout was reused after
+  `git checkout -- .` put Chrome's own files back (the sync's tag checkout stops on files the patches changed;
+  `apply-patches.py` rebuilds them from Chrome's copies either way). Every patch applied unchanged, with -9's history
+  import, -10's and -11's changes; `blink-xr-camera-update-uaf.patch` still isn't on the branch and stays.
+  `scripts/check-engine-update.sh --check` passes.
+- 19 Dec 2026: **engine-159.0.8154.113-2**, the first engine built with the CraCEF → CraEngine rename (0308b8463; the
+  class keeps its CraCEFRuntime runtime name). The page menu's Chrome commands Cra doesn't take over make the page
+  right-clicked Chrome's active tab first, so Reload in a Little Window that isn't key reloads its own page, not the
+  browser window's (#1979, scenario `page-menu-reload-little-window`; the test hook runs IDC_RELOAD, IDC_BACK and
+  IDC_FORWARD). An extension's `chrome.downloads.download` path below Downloads reaches the app whole, folders and
+  all (#1982, `extension-download-folders`). arm64 passed `web-features` (109 scenarios).
+- 19 Dec 2026: **engine-159.0.8154.113-3**: a page a click opens in a Peek starts with that click, as the tab Chrome
+  would have opened does, so its video may start with sound (YouTube's watch page; #2103, scenario `peek-autoplay`).
+  The Peek loads the link itself, as if typed, and Chrome's autoplay rule (document-user-activation-required) never
+  saw the click. The bridge notes a click that carries over by Chrome's own rule (ShouldPropagateUserActivation:
+  same host or site, http(s)) when the app is asked whether a link peeks, and the Peek's first load of that address
+  takes it as `was_activated`. Bridge only, no patch. arm64 passed `web-features` (92 run, the 19 that take the screen
+  skipped; the only misses were the recorder's 0.1 % budget under peer load).
+- 19 Dec 2026: **engine-159.0.8154.113-4**: the sidebar's spaces, folders and pinned tabs are in each profile's Chrome
+  bookmarks, so chrome://bookmarks lists them and its Export writes them to a bookmarks file (@rei_notion on X;
+  `cra/sidebar_bookmarks.mm`, CraCore `SidebarBookmarks`, scenario `sidebar-bookmarks`). The bridge class is exported
+  as CraEngineRuntime now: the CraCEFRuntime runtime name it kept since the rename is gone from CraEngine.h and
+  apply-patches.py's CLASSES, so an app from this pin needs this engine or a later one. Bridge only, no patch.
+  arm64 passed `web-features`' functional checks (79 passed and 19 that take the screen skipped in the run; the 13
+  misses passed every expect one at a time, and their recorder-cost misses (0.1 % budget) came out the same on -3 and -4
+  in alternating runs, about 0.085 % each, under peer load).
+- 19 Dec 2026: **engine-159.0.8154.113-5**: -4 crashed Cra at launch on GitHub's macOS runners (CHECK in
+  PermanentFolderOrderingTracker::GetIndexOf from BookmarkMergedSurfaceService::BookmarkNodeAdded). The sidebar
+  bookmarks mirror, waiting for a profile's bookmarks to load, added its folders from inside the model's load notice,
+  so an observer told after it (the merged bookmarks service, started late on a slow Mac) saw nodes in a model it
+  hadn't seen load. It now adds them in a task posted after the notice (crash-sidebar-bookmarks-before-load, scenario
+  `sidebar-bookmarks-before-load`: a second profile loading after its tree came; the engine logs whether that apply ran
+  inside the notice). Bridge only, no patch.
+- 19 Dec 2026: **engine-159.0.8154.113-6**: two Blink patches and a bridge change.
+  - Links between sites (#2070): `cra-paint-holding.patch` keeps the page left on screen until the next one draws
+    content, for up to 4 s (`kCommitDelayDefaultInMs`, Chrome's 500 ms), and a contentful document's first empty
+    paint doesn't end that wait. The bridge's `CraBrowser.handoverColor` paints the gap in the colour of the page
+    left. Arc 1.178 holds the page left the same way. Scenario `cross-site-link-no-white`.
+  - Dark websites (#2109): `cra-dark-site-own-theme.patch` leaves force dark off while a page's own background is
+    dark, as for `color-scheme: dark` (YouTube declares `normal`). Scenario `dark-websites-undeclared-dark`.
+- 20 Dec 2026: **engine-159.0.8154.113-7**: a Blink patch and a bridge change, both from pull requests.
+  - Dark websites (#1921, Yegor Korobeynikov): `cra-dark-websites-background-threshold.patch` inverts a background
+    from brightness 150, the threshold text uses, instead of Chrome's 205, so a mid-bright background (NS.nl's
+    yellow, 196) is darkened with the dark text on it instead of staying bright under text made light. Scenario
+    `dark-websites-mid-bright`.
+  - Copy Image (#2058, PR #2129 by DuroCodes): the bridge adds `ImageCopiedToast` to `--disable-features`, so Copy
+    Image shows no "Image copied" pill, as in Arc. Scenario `silent-copy-image` (the switch); the toast itself is a
+    release-checklist line.
+- 20 Dec 2026: **engine-159.0.8154.113-8**: test hooks for Copy Image (#2058) and a patch that keeps scenarios off the
+  Mac's clipboard.
+  - `cra-test-pasteboard.patch`: with `CRA_TEST_PASTEBOARD` set (a scenario's test copy), Chromium copies to and
+    pastes from that named pasteboard, the one `cra://debug?pasteboard` reads, instead of the Mac's.
+  - The bridge's page menu hook runs `IDC_CONTENT_CONTEXT_COPYIMAGE`, and `CraEngineRuntime.chromeToastState` reports
+    Chrome's own toast over a page (`cra://debug?chromeToast=`). Scenario `copy-image-no-toast`: the image is on the
+    pasteboard and no toast shows. Copy Link Address still shows Chrome's "Link copied" toast (`showing 0`), which is
+    how the readout was checked.

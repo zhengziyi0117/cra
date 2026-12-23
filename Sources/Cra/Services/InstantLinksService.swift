@@ -1,5 +1,5 @@
 import AppKit
-import CraCEF
+import CraEngine
 import Foundation
 import Observation
 #if canImport(FoundationModels)
@@ -9,8 +9,33 @@ import FoundationModels
 /// Shift-Return turns a phrase into a plan using the selected Max provider and opens results from the user's search engine.
 @MainActor @Observable
 final class InstantLinksService {
-    static let shared = InstantLinksService()
     private init() {}
+
+    /// The rows now showing, newest first. Transient: never saved.
+    private(set) var pending: [Pending] = []
+
+    // MARK: Run
+
+    @ObservationIgnored private var tasks: [UUID: Task<Void, Never>] = [:]
+
+    @ObservationIgnored private var watchdogs: [UUID: Task<Void, Never>] = [:]
+
+    @ObservationIgnored private weak var storeInUse: SidebarStore?
+
+    /// What the last run did, for `cra://debug?instantLinks=`.
+    @ObservationIgnored private var lastPlan: InstantLinks.Plan?
+
+    @ObservationIgnored private var lastOpenings: [InstantLinks.Search] = []
+
+    @ObservationIgnored private var lastOpened: Int?
+
+    @ObservationIgnored private var lastFellBack = false
+
+    @ObservationIgnored private var warmSession: Any?
+}
+
+extension InstantLinksService {
+    static let shared = InstantLinksService()
 
     /// A row at the top of a space's Today: "Searching the web for you…", or the error.
     struct Pending: Equatable, Identifiable {
@@ -20,9 +45,6 @@ final class InstantLinksService {
         /// The run started from ⌘T's new-tab bar: Arc draws the row as the open one, as it does the New Tab row.
         var current = false
     }
-
-    /// The rows now showing, newest first. Transient: never saved.
-    private(set) var pending: [Pending] = []
 
     func pending(in space: UUID) -> [Pending] { pending.filter { $0.space == space } }
 
@@ -51,18 +73,6 @@ final class InstantLinksService {
         !(ChatGPTMax.shared.selected && store.isIncognito(space: space)) && store.settings.instantLinks && (TidyTabsService.fakeModel || TidyTabsService.shared.modelAvailable)
     }
 
-    // MARK: Run
-
-    @ObservationIgnored private var tasks: [UUID: Task<Void, Never>] = [:]
-    @ObservationIgnored private var watchdogs: [UUID: Task<Void, Never>] = [:]
-    @ObservationIgnored private weak var storeInUse: SidebarStore?
-
-    /// What the last run did, for `cra://debug?instantLinks=`.
-    @ObservationIgnored private var lastPlan: InstantLinks.Plan?
-    @ObservationIgnored private var lastOpenings: [InstantLinks.Search] = []
-    @ObservationIgnored private var lastOpened: Int?
-    @ObservationIgnored private var lastFellBack = false
-
     /// The model's first answer after launch took 7.7 s, a warm one 2.1: the bar opening loads it. The
     /// session is kept until the next run uses it.
     func prewarm(_ store: SidebarStore) {
@@ -75,8 +85,6 @@ final class InstantLinksService {
         }
         #endif
     }
-
-    @ObservationIgnored private var warmSession: Any?
 
     /// Shift-Return on `phrase`: the row appears, the plan is made, the searches run, the results open
     /// in `space` and the row goes. `engine` is the one the bar searched with.
@@ -261,7 +269,7 @@ final class InstantLinksService {
     /// whatever the count. When the engine isn't Google (Arc reads Google's only) or the space is
     /// incognito, the engine's own results page opens, one per search whatever the count.
     private static func links(for search: InstantLinks.Search, engine: ChromiumSearchEngine, profilePath: String?, incognito: Bool) async -> [URL] {
-        let enginePage = URL(string: engine.searchURL(search.query))
+        let enginePage = SerializedURL.parse(engine.searchURL(search.query))
         if let template = searchTemplate {
             let encoded = search.query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? search.query
             let url = template.replacingOccurrences(of: "{searchTerms}", with: encoded)

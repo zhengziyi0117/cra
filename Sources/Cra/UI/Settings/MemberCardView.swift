@@ -6,6 +6,7 @@ import SwiftUI
 /// Arc has the account and Sync Sidebar, then "Share Cra with a Friend" where Arc has "Gift Arc to a Friend".
 struct SyncPane: View {
     @Bindable var nav: SettingsNavigation
+    let actions: SettingsActions
     private let system = SystemIntegration.shared
 
     var body: some View {
@@ -23,6 +24,9 @@ struct SyncPane: View {
                     VStack(alignment: .leading, spacing: 0) {
                         SyncSection()
                         ShareCraCard { nav.sharing = true }.padding(.top, 20)
+                        // Bringing your data in and taking it out, beside sync (Pacct's mockups, 11 Dec 2026; it was at the
+                        // foot of Advanced).
+                        YourDataSection(actions: actions).padding(.top, 20)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -34,6 +38,39 @@ struct SyncPane: View {
         .scrollIndicators(.automatic)
         .onAppear { system.refresh() }
         .sheet(isPresented: $nav.sharing) { ShareCraSheet() }
+    }
+}
+
+/// Your data: import from another browser, and the two exports (bookmarks, and Arc 1.176's Export Data).
+private struct YourDataSection: View {
+    let actions: SettingsActions
+    @Environment(SidebarStore.self) private var store
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SettingsHeader("Your data")
+            SettingsFeatureCard {
+                SettingsPlainRow("Import from another browser",
+                                 detail: importDetail,
+                                 trailing: { Button("Import…") { actions.importData() } })
+                SettingsCardDivider()
+                SettingsPlainRow("Export spaces and pinned tabs",
+                                 detail: "Save favorites and pinned tabs as a bookmarks file.",
+                                 trailing: { Button("Export…") { SidebarExport.run(store, in: NSApp.keyWindow) } })
+                SettingsCardDivider()
+                // Arc 1.176's Export Data (GitHub #1200).
+                SettingsPlainRow("Export spaces and tabs as text",
+                                 detail: "Save every space and its tabs as Markdown.",
+                                 trailing: { Button("Export Data") { SidebarExport.runDataExport(store, in: NSApp.keyWindow) } })
+            }
+        }
+    }
+
+    private var importDetail: String {
+        let names = ImportSource.allCases.filter { !$0.kind.takesExportedFile && $0.isAvailable }.map(\.name)
+        return names.isEmpty
+            ? "Bring bookmarks, tabs and passwords from Safari."
+            : "Bring tabs and passwords from \(names.prefix(2).joined(separator: ", ")) and more."
     }
 }
 
@@ -49,7 +86,7 @@ private struct DefaultBrowserBanner: View {
                 Label(prompting ? "Confirm in the Dialog…" : "Make Cra your default", systemImage: "heart.fill")
                     .font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
                     .padding(.horizontal, 10).frame(height: 24)
-                    .background(RoundedRectangle(cornerRadius: 5.5, style: .continuous).fill(Color.settingsBlue))
+                    .background(RoundedRectangle(cornerRadius: 5.5, style: .continuous).fill(Color.settingsAccent))
             }
             .buttonStyle(.plain)
             .disabled(prompting)
@@ -61,12 +98,17 @@ private struct DefaultBrowserBanner: View {
 
 // MARK: - The card
 
-/// The card and Arc's three buttons under it: share it, save it as a picture, copy it.
+/// The card and Arc's three buttons under it: share it, save it as a picture, copy it. The card turns toward the
+/// pointer and lights its art there, as Arc's does (MemberCardTilt); the buttons and the picture they make stay flat.
 private struct MemberCardColumn: View {
+    @Environment(SidebarStore.self) private var store
     @State private var copied = false
+    @State private var showingNameEditor = false
 
     private var card: MemberCard {
-        MemberCard(fullName: NSFullUserName(), since: Self.joined, now: Date())
+        let c = MemberCard(fullName: store.memberFullName, since: Self.joined, now: Date())
+        MemberCardHover.shared.name = c.name
+        return c
     }
 
     /// The day Cra's data folder was made: the first time Cra ran on this Mac with this profile.
@@ -77,8 +119,7 @@ private struct MemberCardColumn: View {
     var body: some View {
         let card = card
         VStack(spacing: 18) {
-            MemberCardFace(card: card)
-                .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+            TiltingMemberCard(card: card)
             HStack(spacing: 34) {
                 if let image = Self.render(card) {
                     ShareLink(item: Image(nsImage: image), message: Text(ShareCra.text),
@@ -91,6 +132,14 @@ private struct MemberCardColumn: View {
                     .help("Save your card as a picture")
                 Button { copy(card) } label: { Image(systemName: copied ? "checkmark" : "doc.on.doc") }
                     .help("Copy your card")
+                // Discussion #1585: a name of your own for the card, outside the card with the other actions.
+                Button { showingNameEditor = true } label: { Image(systemName: "pencil") }
+                    .help("Edit the name on your card")
+                    .popover(isPresented: $showingNameEditor) {
+                        MemberNameEditor(name: Binding(get: { store.settings.memberName },
+                                                       set: { store.settings.memberName = $0 }),
+                                         showing: $showingNameEditor)
+                    }
             }
             .buttonStyle(.plain)
             .font(.system(size: 16))
@@ -99,6 +148,7 @@ private struct MemberCardColumn: View {
     }
 
     @MainActor static func render(_ card: MemberCard) -> NSImage? {
+        MemberCardHover.shared.pictures += 1
         let renderer = ImageRenderer(content: MemberCardFace(card: card).environment(\.colorScheme, .light))
         renderer.scale = 2
         return renderer.nsImage
@@ -123,6 +173,108 @@ private struct MemberCardColumn: View {
     }
 }
 
+/// A small editor for the name on the card: Done trims it, "Reset" clears it, and an empty name
+/// means the macOS name too (Discussion #1585).
+private struct MemberNameEditor: View {
+    @Binding var name: String?
+    @Binding var showing: Bool
+    @State private var draft: String
+    private let macName = NSFullUserName()
+
+    init(name: Binding<String?>, showing: Binding<Bool>) {
+        self._name = name
+        self._showing = showing
+        _draft = State(initialValue: name.wrappedValue ?? "")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Name on your card").font(.headline)
+            TextField("Full name", text: $draft, prompt: Text(macName))
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 240)
+            HStack {
+                Button("Reset") { name = nil; showing = false }
+                    .help("Use your macOS full name")
+                Spacer()
+                Button("Cancel") { showing = false }
+                Button("Done") {
+                    let trimmed = draft.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                    name = trimmed.isEmpty ? nil : trimmed
+                    showing = false
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(16)
+        .frame(width: 280)
+    }
+}
+
+/// The card on screen, turned toward the pointer. A view of its own, so a pointer move redraws the card alone: in the
+/// column it reran the column's body, which draws the 480 × 720 share picture and reads the data folder's creation
+/// date (docs/reviewing.md: nothing expensive per update; `cra://debug?memberCard=` counts the pictures).
+private struct TiltingMemberCard: View {
+    let card: MemberCard
+    /// What the pointer did. It is drawn through Reduce Motion as the setting is now, so a change of the setting shows
+    /// with the pointer at rest (MemberCardTilt.drawn).
+    @State private var tilt = MemberCardTilt.flat
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    /// The setting, or what a scenario set: `cra://debug?memberCardReduceMotion=` for this card, else
+    /// `cra://debug?reduceMotion=` for the app (ReduceMotion). SwiftUI's value is read-only.
+    private var reduceMotion: Bool { MemberCardHover.shared.reduceMotion ?? ReduceMotion.forced ?? systemReduceMotion }
+
+    var body: some View {
+        let reach = MemberCardTilt.reach(in: MemberCardFace.size)
+        let drawn = tilt.drawn(reduceMotion: reduceMotion)
+        MemberCardFace(card: card, hover: drawn)
+            .scaleEffect(drawn.scale)
+            // SwiftUI turns the left edge (about y) and the bottom edge (about x) of a positive angle toward the
+            // viewer, with the eye one card height away, as Arc's card turns.
+            .rotation3DEffect(.degrees(-drawn.yaw), axis: (x: 0, y: 1, z: 0))
+            .rotation3DEffect(.degrees(-drawn.pitch), axis: (x: 1, y: 0, z: 0))
+            .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+            // The pointer is read in the flat card's points, so the turn doesn't move what is under it, and as far
+            // around it as the grown, turned card reaches, so the card stays up while the pointer is on it near an
+            // edge (MemberCardTilt.isOnCard). The padding back out keeps the layout to the flat card.
+            .frame(width: MemberCardFace.size.width, height: MemberCardFace.size.height)
+            // Where the flat card is in its window, for `cra://debug?memberCardPoint=` (a scripted Cra only).
+            .clickTarget(MemberCardHover.target)
+            .padding(reach)
+            .contentShape(Rectangle())
+            .onContinuousHover(coordinateSpace: .local) { phase in
+                switch phase {
+                case .active(let point): hover(at: CGPoint(x: point.x - reach, y: point.y - reach))
+                case .ended: leave()
+                }
+            }
+            .padding(-reach)
+            .onChange(of: MemberCardHover.shared.point) { _, point in
+                if let point { hover(at: point) } else { leave() }
+            }
+            // A change of the setting redraws the card with the pointer at rest, so the readout follows it too.
+            .onChange(of: reduceMotion) { _, now in MemberCardHover.shared.shown = tilt.drawn(reduceMotion: now) }
+    }
+
+    private func hover(at point: CGPoint) {
+        guard MemberCardTilt.isOnCard(point, in: MemberCardFace.size, hovered: tilt.lightStrength > 0,
+                                      reduceMotion: reduceMotion) else { return leave() }
+        // Turned as with Reduce Motion off; the body draws it as the setting is.
+        let next = MemberCardTilt.hovered(at: point, in: MemberCardFace.size, reduceMotion: false)
+        guard next != tilt else { return }
+        let coming = tilt.lightStrength == 0
+        withAnimation(.smooth(duration: coming ? MemberCardTilt.settle : MemberCardTilt.follow)) { tilt = next }
+        MemberCardHover.shared.shown = next.drawn(reduceMotion: reduceMotion)
+    }
+
+    private func leave() {
+        let next = tilt.left
+        guard next != tilt else { return }
+        withAnimation(.smooth(duration: MemberCardTilt.settle)) { tilt = next }
+        MemberCardHover.shared.shown = next.drawn(reduceMotion: reduceMotion)
+    }
+}
+
 /// The card itself, 240 × 360 pt like Arc's: a cream card, a picture of Cra's mark on the app icon's sand, the
 /// member's name and nickname, the stamps, and a foot with the date they joined.
 struct MemberCardFace: View {
@@ -131,8 +283,12 @@ struct MemberCardFace: View {
     static let blue = Color(.sRGB, red: 0x3f / 255, green: 0x6d / 255, blue: 0xf5 / 255)
     static let coral = Color(.sRGB, red: 0xf0 / 255, green: 0x57 / 255, blue: 0x4f / 255)
     static let green = Color(.sRGB, red: 0x4f / 255, green: 0xbe / 255, blue: 0x7e / 255)
+    /// The card's own frame, which places the light over the art.
+    fileprivate static let space = "member card"
 
     let card: MemberCard
+    /// The pointer's light over the art, on screen only: nil in the picture Share, Save and Copy make.
+    var hover: MemberCardTilt?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -175,6 +331,7 @@ struct MemberCardFace: View {
         .padding(16)
         .frame(width: Self.size.width, height: Self.size.height)
         .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Self.cream))
+        .coordinateSpace(.named(Self.space))
         .accessibilityElement(children: .combine)
     }
 
@@ -183,6 +340,7 @@ struct MemberCardFace: View {
     /// gradient so they overlap like the mark's translucent segments (Victor picked this, variant D, 12 Nov 2026).
     private var art: some View {
         LinearGradient(colors: [theme.light, theme.deep], startPoint: .topLeading, endPoint: .bottomTrailing)
+            .overlay { if let hover { ArtLight(hover: hover) } }
             .mask {
                 ZStack {
                     Rectangle()
@@ -287,6 +445,76 @@ private struct Hatch: Shape {
             x += 2.5
         }
         return p
+    }
+}
+
+/// The pointer's light over the art: white in its middle, fading out over more than the card's width, so it washes
+/// the whole art and most on the pointer's side, as Arc's does. Placed by the card's frame, which the art is 16 pt
+/// inside of. It comes up quickly and fades slowly.
+private struct ArtLight: View {
+    let hover: MemberCardTilt
+
+    var body: some View {
+        GeometryReader { g in
+            let art = g.frame(in: .named(MemberCardFace.space))
+            let card = MemberCardFace.size
+            RadialGradient(colors: [.white.opacity(MemberCardTilt.lightOpacity), .white.opacity(0)],
+                           center: UnitPoint(x: (hover.light.x * card.width - art.minX) / max(art.width, 1),
+                                             y: (hover.light.y * card.height - art.minY) / max(art.height, 1)),
+                           startRadius: 0, endRadius: MemberCardTilt.lightReach * card.width)
+        }
+        .opacity(hover.lightStrength)
+        .animation(hover.lightStrength == 0 ? .easeOut(duration: MemberCardTilt.lightFade) : .smooth(duration: MemberCardTilt.follow),
+                   value: hover.lightStrength)
+        .allowsHitTesting(false)
+    }
+}
+
+/// `cra://debug?memberCardHover=<x>,<y>|off`: the pointer on Settings' member card at that point (in the flat card's
+/// points, 240 × 360, past them in the band the grown card reaches) or gone, as a mouse moves it, so a scenario turns
+/// the card with no mouse. `memberCard=<label>`:
+/// "member card <label>: yaw=… pitch=… scale=… light=<x>,<y> strength=… pictures=<n>", what the card last turned to,
+/// and how many share pictures the column drew since the last readout, then none again.
+@MainActor
+@Observable
+final class MemberCardHover {
+    static let shared = MemberCardHover()
+    var point: CGPoint?
+    /// Reduce Motion as a scenario sets it (nil: the system's setting).
+    var reduceMotion: Bool?
+    @ObservationIgnored var shown = MemberCardTilt.flat
+    /// The share pictures MemberCardColumn.render drew since the last readout: none for a pointer move.
+    @ObservationIgnored var pictures = 0
+    /// The name the card last drew, for the scenario readout (`cra://debug?memberCardName=`).
+    @ObservationIgnored var name = ""
+
+    static func move(_ value: String) {
+        let xy = value.split(separator: ",").compactMap { Double($0) }
+        shared.point = xy.count == 2 ? CGPoint(x: xy[0], y: xy[1]) : nil
+    }
+
+    static func readout(_ label: String) -> String {
+        let t = shared.shown, pictures = shared.pictures
+        shared.pictures = 0
+        func n(_ v: Double) -> String { String(format: "%.2f", v) }
+        return "member card \(label): yaw=\(n(t.yaw)) pitch=\(n(t.pitch)) scale=\(n(t.scale)) "
+            + "light=\(n(t.light.x)),\(n(t.light.y)) strength=\(n(t.lightStrength)) pictures=\(pictures)"
+    }
+
+    /// The flat card's name in DialogClick.frames.
+    static let target = "member card"
+
+    /// `cra://debug?memberCardPoint=<x>,<y>`: "member card point: <x> <y>", that point of the flat card (its 240 × 360
+    /// points, past them in the band the grown card reaches) in top-left screen points, as `rowPoint` gives a row's:
+    /// where scripts/scenario.sh's `click member-card <x>,<y> move` puts the real pointer, so the card's own
+    /// `.onContinuousHover` reads it. "none" with no Settings window on the card's tab.
+    static func screenPoint(_ value: String, in window: NSWindow?) -> String {
+        let xy = value.split(separator: ",").compactMap { Double($0) }
+        guard xy.count == 2, let card = DialogClick.frames[target], let window, let root = window.contentView,
+              let top = NSScreen.screens.first?.frame.maxY else { return "member card point: none" }
+        let x = card.minX + xy[0], y = card.minY + xy[1]
+        let p = window.convertPoint(toScreen: root.convert(NSPoint(x: x, y: root.isFlipped ? y : root.bounds.height - y), to: nil))
+        return "member card point: \(Int(p.x)) \(Int(top - p.y))"
     }
 }
 

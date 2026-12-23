@@ -1,6 +1,6 @@
-// The bridge on Chrome's own framework: Sources/CraCEF/include/CraCEF.h (copied here as cra/CraCEF.h by
-// engine/chromium/apply.sh), the same surface Cra's Swift app drives on CEF. docs/chromium-engine.md has
-// the plan; step 3 fills this in method by method.
+// The bridge on Chrome's own framework: Sources/CraEngine/include/CraEngine.h (copied here as cra/CraEngine.h by
+// engine/chromium/apply.sh), the surface Cra's Swift app drives. docs/chromium-engine.md has the plan; step 3 fills
+// this in method by method.
 //
 // Shape: one hidden Chrome Browser per profile holds that profile's pages as tabs, behind a blank first tab
 // that keeps the Browser open when Cra has no page in it. Each of Cra's pages carries views::CraHostedPageKey,
@@ -9,23 +9,27 @@
 //
 // What isn't done yet does nothing and returns an empty answer. Each such method says "Not yet".
 
-// CraCEF.h's properties are synthesized as the CEF bridge has them; Chrome's own code spells it out.
+// CraEngine.h's properties are synthesized implicitly; Chrome's own code spells it out.
 #pragma clang diagnostic ignored "-Wobjc-missing-property-synthesis"
 
 #define CRA_APPLICATION_SUPERCLASS BrowserCrApplication
 #import "chrome/browser/chrome_browser_application_mac.h"
-#import "cra/CraCEF.h"
+#import "cra/CraEngine.h"
 
+#include "cra/adaptive_dark_policy.h"
 #include "cra/bridge.h"
 #include "cra/CraContentBlocker.h"
 #include "cra/downloads.h"
 #include "cra/extension_install_prompt.h"
+#include "cra/password_prompt.h"
 #include "cra/fetch.h"
 #include "cra/history.h"
+#include "cra/web_apps.h"
 #include "cra/managed_extensions.h"
 #include "cra/page_protocol.h"
 #include "cra/permission_prompt.h"
 #include "cra/profile_prefs.h"
+#include "cra/sidebar_bookmarks.h"
 
 #include <fcntl.h>
 #include <objc/message.h>
@@ -42,8 +46,12 @@
 #include "base/no_destructor.h"
 #include "base/command_line.h"
 #include "base/functional/bind.h"
+#include "base/feature_list.h"
+#include "third_party/blink/public/common/features.h"
+#include "third_party/blink/public/common/web_preferences/web_preferences.h"
 #include "base/functional/callback_helpers.h"
 #include "base/json/json_reader.h"
+#include "base/files/file.h"
 #include "base/location.h"
 #include "base/memory/raw_ptr.h"
 #include "base/scoped_observation.h"
@@ -52,9 +60,11 @@
 #include "base/strings/sys_string_conversions.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/single_thread_task_runner.h"
+#include "base/task/task_runner.h"
 #include "base/version_info/version_info.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/browser_process.h"
+#include "chrome/browser/download/download_prefs.h"
 #include "chrome/browser/external_protocol/external_protocol_handler.h"
 #include "chrome/browser/custom_handlers/protocol_handler_registry_factory.h"
 #include "components/custom_handlers/protocol_handler.h"
@@ -75,6 +85,7 @@
 #include "chrome/browser/devtools/devtools_window.h"
 #include "chrome/browser/cra_engine_hooks.h"
 #include "chrome/browser/cra_extension_install_hook.h"
+#include "chrome/browser/cra_password_prompt_hook.h"
 #include "chrome/browser/cra_permission_hook.h"
 #include "chrome/browser/lifetime/application_lifetime.h"
 #include "chrome/browser/lifetime/application_lifetime_desktop.h"
@@ -91,6 +102,7 @@
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
 #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
 #include "chrome/browser/ui/browser_active_state_manager/browser_active_state_manager.h"
+#include "chrome/browser/ui/tabs/tab_group_model.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "chrome/browser/ui/unload_controller.h"
@@ -100,9 +112,11 @@
 #include "components/saved_tab_groups/public/types.h"
 #include "components/tab_groups/tab_group_color.h"
 #include "components/tab_groups/tab_group_id.h"
+#include "components/tab_groups/tab_group_visual_data.h"
 #include "chrome/common/chrome_result_codes.h"
 #include "components/keep_alive_registry/keep_alive_types.h"
 #include "components/keep_alive_registry/scoped_keep_alive.h"
+#include "components/tabs/public/tab_group.h"
 #include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_entry.h"
@@ -162,7 +176,9 @@
 #include "ui/gfx/image/image.h"
 #include "components/input/native_web_keyboard_event.h"
 #include "third_party/blink/public/common/input/web_input_event.h"
+#include "net/base/file_stream.h"
 #include "net/base/net_errors.h"
+#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
 #include "ui/base/base_window.h"
 #include "extensions/browser/view_type_utils.h"
 #include "extensions/common/mojom/context_type.mojom.h"
@@ -188,13 +204,18 @@
 #include "chrome/browser/extensions/extension_install_prompt_show_params.h"
 #include "extensions/common/mojom/view_type.mojom.h"
 #include "ui/views/controls/webview/cra_hosted_page.h"
+#include "ui/views/controls/webview/webview.h"
 #include "ui/compositor/compositor.h"
 #include "ui/views/widget/widget.h"
 #include "chrome/browser/ui/browser_element_identifiers.h"
 #include "chrome/browser/ui/interaction/browser_elements.h"
+#include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+#include "chrome/browser/ui/toasts/api/toast_id.h"
+#include "chrome/browser/ui/toasts/toast_controller.h"
 #include "ui/base/interaction/element_tracker.h"
 #include "ui/views/view.h"
 #include "ui/views/view_class_properties.h"
+#include "ui/views/view_utils.h"
 #include "ui/base/page_transition_types.h"
 #include "url/gurl.h"
 #include "url/origin.h"
@@ -209,6 +230,9 @@ extern "C" int CraEngineMain(int argc, const char** argv);
 - (std::string)boostTintForPrefs;
 - (void)contentsCreated:(content::WebContents*)contents;
 - (void)pageStartedNavigation:(content::NavigationHandle*)handle;
+- (void)pageReadyToCommit:(content::NavigationHandle*)handle;
+- (void)beginHandover;
+- (void)endHandover;
 - (void)pageFinishedNavigation:(content::NavigationHandle*)handle;
 - (void)pageLoadingChanged;
 - (void)pageProgress:(double)progress;
@@ -292,9 +316,10 @@ NSMutableArray<void (^)(void)>* g_ready_blocks = nil;
 // start-up to Cra's quit.
 ScopedKeepAlive* g_keep_alive = nullptr;
 
-// The app's handlers (CraCEF.h says what each is for).
+// The app's handlers (CraEngine.h says what each is for).
 CraBrowser* _Nullable (^g_extension_tab_handler)(NSString*, NSString* _Nullable, BOOL, CraBrowser* _Nullable) = nil;
 void (^g_stray_page_handler)(NSString*, NSString* _Nullable) = nil;
+void (^g_tab_group_handler)(NSString*, NSString*, NSInteger, NSArray<CraBrowser*>*) = nil;
 void (^g_process_event_handler)(NSString*, NSString*, NSString* _Nullable) = nil;
 void (^g_view_source_handler)(CraBrowser*, NSString*) = nil;
 void (^g_relaunch_handler)(NSArray<NSString*>*) = nil;
@@ -375,6 +400,32 @@ std::string BoostTint(content::WebContents* contents) {
   return page ? [page boostTintForPrefs] : std::string();
 }
 
+// Engine-level Adaptive Dark Mode (Safari 27.3 design; cra_engine_hooks.h): decides per WebContents
+// whether Blink's paint-time DarkModeFilter should darken the page.
+cra::adaptive_dark::Policy& CurrentAdaptiveDarkPolicy() {
+  static base::NoDestructor<cra::adaptive_dark::Policy> policy;
+  return *policy;
+}
+
+const GURL& AdaptiveDarkPageUrl(content::WebContents* contents) {
+  const GURL& committed = contents->GetLastCommittedURL();
+  return committed.is_valid() ? committed : contents->GetVisibleURL();
+}
+
+bool AdaptsWebContents(content::WebContents* contents) {
+  if (!contents) {
+    return false;
+  }
+  const GURL& url = AdaptiveDarkPageUrl(contents);
+  return cra::adaptive_dark::Adapts(CurrentAdaptiveDarkPolicy(), url.scheme(), url.host());
+}
+
+// What the page's force-dark preference holds (cra-adaptive-dark-mode.patch): Cra's plan, or chrome://flags'
+// "Auto Dark Mode for Web Contents" (#enable-force-dark), which darkens every page as in Chrome (#1831).
+bool ForcesDarkWebContents(content::WebContents* contents) {
+  return AdaptsWebContents(contents) || base::FeatureList::IsEnabled(blink::features::kForceWebContentsDarkMode);
+}
+
 // A page Cra is closing (-[CraBrowser close]): its "Leave site?" is answered Leave without showing (#705).
 const char kClosingWithoutAsking = 0;
 bool ClosingWithoutAsking(content::WebContents* contents) {
@@ -388,8 +439,10 @@ void Later(base::OnceClosure task) {
   base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, std::move(task));
 }
 
-// The CEF bridge's Picture in Picture script (Sources/CraCEF/CraCEF.mm says what it picks). Its `send` reported
-// to the CEF bridge; Chrome reports the same through the page observer, so it gets a no-op.
+// Cra's Picture in Picture script. `x`/`y` (view DIPs, -1 for none) pick the video under a context-menu click;
+// otherwise the playing, largest video wins. Automatic requests (leaving the tab) take only an audible, playing
+// video of some size: muted ones are hover previews (YouTube's thumbnails play muted on hover) or GIF-like loops.
+// Chrome reports what happens through the page observer, so its `send` is a no-op.
 NSString* PictureInPictureScript(BOOL automatic, int x, int y) {
     return [NSString stringWithFormat:
         @"(function(send){var auto=%d,x=%d,y=%d;try{"
@@ -439,6 +492,16 @@ NSString* Hex(std::optional<SkColor> color) {
     return @"";
   }
   return [NSString stringWithFormat:@"#%02X%02X%02X", SkColorGetR(*color), SkColorGetG(*color), SkColorGetB(*color)];
+}
+
+// "#RRGGBB" (CraBrowser.handoverColor), or nothing.
+std::optional<SkColor> ColorFromHex(NSString* hex) {
+  unsigned rgb = 0;
+  if (hex.length != 7 || [hex characterAtIndex:0] != '#' ||
+      ![[NSScanner scannerWithString:[hex substringFromIndex:1]] scanHexInt:&rgb]) {
+    return std::nullopt;
+  }
+  return SkColorSetRGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
 }
 
 // A page of Cra's tells its CraBrowser what happens to it: the page itself, its favicon and its find results.
@@ -502,8 +565,8 @@ class PageObserver : public content::WebContentsObserver,
     }
   }
   // Chromium calls this for a Document Picture in Picture window too (documentPictureInPicture.requestWindow): a
-  // page of the site's own, with its own player controls. Cra's Picture in Picture is the video's, as CEF reported
-  // it, so only a video counts; its controls over a document window doubled the site's (GitHub #460).
+  // page of the site's own, with its own player controls. Cra's Picture in Picture is the video's, so only a
+  // video counts; its controls over a document window doubled the site's (GitHub #460).
   void MediaPictureInPictureChanged(bool) override {
     [owner_ pagePictureInPicture:web_contents()->HasPictureInPictureVideo()];
   }
@@ -579,6 +642,11 @@ class PageObserver : public content::WebContentsObserver,
     WatchTabCapture();
     if (handle->IsInPrimaryMainFrame() && !handle->IsSameDocument()) {
       [owner_ pageStartedNavigation:handle];
+    }
+  }
+  void ReadyToCommitNavigation(content::NavigationHandle* handle) override {
+    if (handle->IsInPrimaryMainFrame() && !handle->IsSameDocument()) {
+      [owner_ pageReadyToCommit:handle];
     }
   }
   void DidFinishNavigation(content::NavigationHandle* handle) override {
@@ -663,14 +731,14 @@ class PageObserver : public content::WebContentsObserver,
 // would go to a window with nothing in it). Chrome still anchors bubbles to it (an extension's popup), which Cra's
 // app finds as a child of a page window (ExtensionPopupCandidate) and frames under its own button.
 // The windows MakeHostWindow made, and the unseen stray windows (StrayWindows); Chrome's window class answers NO for
-// them (swapped once, as Cra's app does for CEF's page windows in EmbeddedPages: the window's own class may be a KVO
+// them (swapped once, as Cra's app does for page windows in EmbeddedPages: the window's own class may be a KVO
 // subclass, so it isn't replaced).
 NSHashTable<NSWindow*>* g_host_windows = nil;
 
-// Where and how pages and Chrome's windows for them came on screen: cra://debug?pageWindows= (#354), as the CEF
-// bridge counts them. On the engine a page is a view in a Cra window, and Chrome's only windows for pages are a
-// profile's hidden window and a page's DevTools window: a window shown on a display brings that display to a
-// desktop, so they start on the Cra window in use (g_page_window_start), without macOS's animation.
+// Where and how pages and Chrome's windows for them came on screen: cra://debug?pageWindows= (#354). On the engine a
+// page is a view in a Cra window, and Chrome's only windows for pages are a profile's hidden window and a page's
+// DevTools window: a window shown on a display brings that display to a desktop, so they start on the Cra window in
+// use (g_page_window_start), without macOS's animation.
 NSInteger g_page_windows_shown = 0;
 NSInteger g_page_windows_away = 0;
 NSInteger g_page_windows_animated = 0;
@@ -687,8 +755,8 @@ BOOL FullScreenWindowOnActiveSpace(NSWindow* except) {
 }
 
 // An extension's own window (Bitwarden's vault unlock prompt, chrome.windows.create) that opens over a full-screen
-// Cra joins that Space as a full-screen auxiliary, as the CEF bridge's did: as an ordinary window it opened on a
-// desktop and macOS switched there. Only over a full-screen Cra: an auxiliary window can't go full screen itself.
+// Cra joins that Space as a full-screen auxiliary: as an ordinary window it opened on a desktop and macOS switched
+// there. Only over a full-screen Cra: an auxiliary window can't go full screen itself.
 void JoinFullScreenSpace(NSWindow* window) {
   NSWindowCollectionBehavior behavior = window.collectionBehavior;
   behavior &= ~(NSWindowCollectionBehaviorPrimary | NSWindowCollectionBehaviorFullScreenPrimary |
@@ -832,10 +900,63 @@ void MakeHostWindow(NSWindow* window) {
   NeverKeyOrMain(window);
 }
 
-// The DevTools frontend of a page of Cra's: the panel it shows, on load and on every switch, so ⌥⌘J and Network
-// tell a switch from a close (GitHub #138), as the CEF bridge's frontend hooks report it. And when the element
-// picker lets go (an element picked on the page, or Esc), the frontend asks for the keys: the click that picked
-// left them with the page, and the arrows and DevTools' shortcuts are for the element just picked.
+// Chrome's bubbles over a page (Google's "Continue as" sign-in, Save password, a site's prompt) have the hidden host
+// window as their parent. On the Mac Chrome draws a bubble's buttons disabled while neither the bubble nor its parent
+// is active, and the host never is (NeverKeyOrMain): Google's blue "Continue as" button had grey text (GitHub #1595).
+// The host paints as active while the Cra window it rides along with (PageHost::FollowWindow) is key or main in the
+// active app, as Chrome's own window would be; behind another app the bubble's buttons go grey again, as Chrome's do.
+bool HostShouldPaintAsActive(NSWindow* host) {
+  NSWindow* cra = host.parentWindow;
+  return cra && NSApp.isActive && (cra.isKeyWindow || cra.isMainWindow);
+}
+
+std::vector<std::pair<NSWindow* __weak, std::unique_ptr<views::Widget::PaintAsActiveLock>>>& HostPaintLocks() {
+  static auto* locks =
+      new std::vector<std::pair<NSWindow* __weak, std::unique_ptr<views::Widget::PaintAsActiveLock>>>();
+  return *locks;
+}
+
+void UpdateHostsPaintAsActive() {
+  auto& locks = HostPaintLocks();
+  std::erase_if(locks, [](const auto& entry) {
+    NSWindow* host = entry.first;
+    return !host || !HostShouldPaintAsActive(host);
+  });
+  for (NSWindow* host in g_host_windows) {
+    if (!HostShouldPaintAsActive(host) ||
+        std::any_of(locks.begin(), locks.end(), [host](const auto& entry) { return entry.first == host; })) {
+      continue;
+    }
+    if (views::Widget* widget = views::Widget::GetWidgetForNativeWindow(gfx::NativeWindow(host))) {
+      locks.emplace_back(host, widget->LockPaintAsActive());
+    }
+  }
+}
+
+void WatchKeyWindowsForHosts() {
+  static bool watching = false;
+  if (watching) {
+    return;
+  }
+  watching = true;
+  for (NSNotificationName name in @[
+         NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification, NSWindowDidBecomeMainNotification,
+         NSWindowDidResignMainNotification, NSApplicationDidBecomeActiveNotification,
+         NSApplicationDidResignActiveNotification
+       ]) {
+    [NSNotificationCenter.defaultCenter addObserverForName:name
+                                                    object:nil
+                                                     queue:nil
+                                                usingBlock:^(NSNotification*) {
+                                                  UpdateHostsPaintAsActive();
+                                                }];
+  }
+}
+
+// The DevTools frontend of a page of Cra's: the panel it shows, on load and on every switch, so ⌥⌘J and Network tell
+// a switch from a close (GitHub #138). And when the element picker lets go (an element picked on the page, or Esc),
+// the frontend asks for the keys: the click that picked left them with the page, and the arrows and DevTools'
+// shortcuts are for the element just picked.
 const char kDevToolsPanelScript[] =
     "(function(){if(window.__craPanel)return;window.__craPanel=1;"
     "function find(root,sel){var r=root.querySelector(sel);if(r)return r;var all=root.querySelectorAll('*');"
@@ -851,12 +972,12 @@ const char kDevToolsPanelScript[] =
     "r.getAction('elements.toggle-element-search').addEventListener('Toggled',function(e){"
     "if(!e.data)console.log('__cra_devtools_keys');});});}})();";
 
-// The frontend docked in Cra's card, as on CEF (Sources/CraCEF/CraCEF.mm, kCraDevToolsHooks): Chrome's DevTools window
-// is never shown and stays undocked (patches/cra-devtools.patch), while the frontend loads with can_dock=true, so
-// it draws the page's place, its splitter, its close button and its dock menu. Its embedder calls for docking come
-// back here as console messages instead of going to Chrome: setIsDocked (acknowledged at once; Cra lays the window
-// out), setInspectedPageBounds (where Cra puts the page), closeWindow (the close button) and bringToFront (the
-// frontend asks for the keys: Chrome would activate its never-shown window).
+// The frontend docked in Cra's card: Chrome's DevTools window is never shown and stays undocked
+// (patches/cra-devtools.patch), while the frontend loads with can_dock=true, so it draws the page's place, its
+// splitter, its close button and its dock menu. Its embedder calls for docking come back here as console messages
+// instead of going to Chrome: setIsDocked (acknowledged at once; Cra lays the window out), setInspectedPageBounds
+// (where Cra puts the page), closeWindow (the close button) and bringToFront (the frontend asks for the keys: Chrome
+// would activate its never-shown window).
 const char kDevToolsDockScript[] =
     "(function(){var h=window.InspectorFrontendHost;if(!h||h.__craDock)return;h.__craDock=1;"
     "if(!/[?&]can_dock=true/.test(location.search))return;"
@@ -938,18 +1059,24 @@ class DevToolsFrontendObserver : public content::WebContentsObserver {
 // page's popup or link opened in a new tab, which becomes a Cra tab through the opener's delegate.
 class PageHost : public TabStripModelObserver {
  public:
-  explicit PageHost(BrowserWindowInterface* browser) : browser_(browser) {
-    // The blank page: the Browser stays open with no page of Cra's in it. Never navigated, so it has no renderer
-    // process; about:blank took one of its own for as long as Cra ran.
-    std::unique_ptr<content::WebContents> blank =
-        content::WebContents::Create(content::WebContents::CreateParams(browser->GetProfile()));
-    placeholder_ = blank->GetWeakPtr();
-    // Not a tab to extensions (chrome.tabs.query, chrome.windows.getAll), as a spare page isn't.
-    placeholder_->SetUserData(content::CraSparePageKey(), std::make_unique<base::SupportsUserData::Data>());
-    browser->GetTabStripModel()->AppendWebContents(std::move(blank), /*foreground=*/true);
+  // `own_window`: a window an extension opened with windows.create on a page (StrayWindows::TakePages), which hosts
+  // its own pages from then on. It gets no blank page, so it closes with its last page, as Chrome's window does
+  // with its last tab (GitHub #1269).
+  explicit PageHost(BrowserWindowInterface* browser, bool own_window = false) : browser_(browser) {
+    if (!own_window) {
+      // The blank page: the Browser stays open with no page of Cra's in it. Never navigated, so it has no renderer
+      // process; about:blank took one of its own for as long as Cra ran.
+      std::unique_ptr<content::WebContents> blank =
+          content::WebContents::Create(content::WebContents::CreateParams(browser->GetProfile()));
+      placeholder_ = blank->GetWeakPtr();
+      // Not a tab to extensions (chrome.tabs.query, chrome.windows.getAll), as a spare page isn't.
+      placeholder_->SetUserData(content::CraSparePageKey(), std::make_unique<base::SupportsUserData::Data>());
+      browser->GetTabStripModel()->AppendWebContents(std::move(blank), /*foreground=*/true);
+    }
     browser->GetTabStripModel()->AddObserver(this);
     MakeHostWindow(window());
     StopDrawing();
+    WatchKeyWindowsForHosts();
   }
 
   // The window is never seen, but on screen (a bubble Chrome anchors to it, an extension's popup, only shows over a
@@ -982,6 +1109,7 @@ class PageHost : public TabStripModelObserver {
     [hidden setFrame:cra.frame display:NO];
     [cra addChildWindow:hidden ordered:NSWindowAbove];
     StopDrawing();
+    UpdateHostsPaintAsActive();
   }
 
   // Makes the blank page the active one, so a popup that opened in front leaves Chrome's window before Cra
@@ -1025,9 +1153,96 @@ class PageHost : public TabStripModelObserver {
     }
   }
 
+  // A tab group in this Browser changed. Chrome's own group UI is never seen here, so an extension changed it
+  // (chrome.tabs.group, chrome.tabGroups.update, chrome.tabs.ungroup). The app hears of each group once the change is
+  // done (SendGroups): TabStripModel tells observers of some steps while a group's tabs are still moving.
+  void TabGroupedStateChanged(TabStripModel* model,
+                              std::optional<tab_groups::TabGroupId> old_group,
+                              std::optional<tab_groups::TabGroupId> new_group,
+                              tabs::TabInterface* tab,
+                              int index) override {
+    if (old_group) {
+      QueueGroup(*old_group);
+    }
+    if (new_group) {
+      QueueGroup(*new_group);
+    }
+  }
+
+  void OnTabGroupChanged(const TabGroupChange& change) override {
+    if (change.type != TabGroupChange::kEditorOpened && change.type != TabGroupChange::kMoved) {
+      QueueGroup(change.group);
+    }
+  }
+
+  // An ephemeral group (Chrome's focus mode), which the app doesn't hear of, became a regular one.
+  void OnTabGroupPromoted(const tab_groups::TabGroupId& group) override { QueueGroup(group); }
+
   void OnTabStripModelDestroyed(TabStripModel* model) override;
 
+  // A page that was in the window before it became a host: a Cra tab, as an extension's tabs.create page is.
+  void AdoptOwnPage(content::WebContents* page, bool background) {
+    Adopt(page->GetWeakPtr(), base::WeakPtr<content::WebContents>(), base::WeakPtr<content::WebContents>(), background);
+  }
+
  private:
+  void QueueGroup(const tab_groups::TabGroupId& group) {
+    if (!g_tab_group_handler) {
+      return;
+    }
+    if (changed_groups_.empty()) {
+      Later(base::BindOnce(&PageHost::SendGroups, base::Unretained(this)));
+    }
+    changed_groups_.insert(group);
+  }
+
+  // Each changed group as it is now, to the app: its title, colour and pages of Cra's, or no pages once it closed. A
+  // group the app never heard of (an ephemeral one) closes unheard. Nothing once quitting starts: Chrome closes every
+  // page then, and so every group, which the app keeps.
+  void SendGroups() {
+    std::set<tab_groups::TabGroupId> changed;
+    changed.swap(changed_groups_);
+    if (!browser_ || !g_tab_group_handler || g_quitting) {
+      return;
+    }
+    TabStripModel* model = browser_->GetTabStripModel();
+    TabGroupModel* groups = model->group_model();
+    struct Change {
+      NSString* group;
+      NSString* title;
+      NSInteger color;
+      NSArray<CraBrowser*>* pages;
+    };
+    std::vector<Change> changes;
+    for (const tab_groups::TabGroupId& group : changed) {
+      NSString* identifier = NS(group.ToString());
+      if (!groups || !groups->ContainsTabGroup(group) || model->IsEphemeralTabGroup(group)) {
+        if (sent_groups_.erase(group)) {
+          changes.push_back({identifier, @"", 0, @[]});
+        }
+        continue;
+      }
+      NSMutableArray<CraBrowser*>* pages = [NSMutableArray array];
+      for (int i = 0; i < model->count(); ++i) {
+        if (model->GetTabGroupForTab(i) == group) {
+          if (CraBrowser* page = BrowserFor(model->GetWebContentsAt(i))) {
+            [pages addObject:page];
+          }
+        }
+      }
+      const tab_groups::TabGroupVisualData* visuals = groups->GetTabGroup(group)->visual_data();
+      sent_groups_.insert(group);
+      changes.push_back({identifier, base::SysUTF16ToNSString(visuals->title()),
+                         static_cast<NSInteger>(visuals->color()), pages});
+    }
+    // After the walk: the app's handler may change the tab strip.
+    for (const Change& change : changes) {
+      if (g_tab_group_handler) {
+        g_tab_group_handler(change.group, change.title, change.color, change.pages);
+      }
+    }
+  }
+
   void Adopt(base::WeakPtr<content::WebContents> page,
              base::WeakPtr<content::WebContents> opener,
              base::WeakPtr<content::WebContents> before,
@@ -1086,10 +1301,24 @@ class PageHost : public TabStripModelObserver {
       return;
     }
     [host adoptContents:page.get()];
+    // An extension may have grouped the page before it was Cra's (chrome.tabs.create, then chrome.tabs.group), when
+    // the app heard of the group without it.
+    if (browser_ && page) {
+      TabStripModel* model = browser_->GetTabStripModel();
+      int index = model->GetIndexOfWebContents(page.get());
+      if (index != TabStripModel::kNoTab) {
+        if (std::optional<tab_groups::TabGroupId> group = model->GetTabGroupForTab(index)) {
+          QueueGroup(*group);
+        }
+      }
+    }
   }
 
   raw_ptr<BrowserWindowInterface> browser_;
   base::WeakPtr<content::WebContents> placeholder_;
+  // Groups changed since the app last heard (QueueGroup), and the groups it heard of and not yet of their closing.
+  std::set<tab_groups::TabGroupId> changed_groups_;
+  std::set<tab_groups::TabGroupId> sent_groups_;
 };
 
 std::map<Profile*, PageHost*>& Hosts() {
@@ -1097,8 +1326,26 @@ std::map<Profile*, PageHost*>& Hosts() {
   return *hosts;
 }
 
-// The Browser closed (Chrome quits): its profile gets a new one if a page asks again. The host itself stays
-// (it is still in the model's observer list while this runs); a few bytes, once per Browser.
+// Windows an extension opened on a page, which host their own pages (GitHub #1269). New pages never go to them:
+// each profile's host in Hosts() takes those.
+std::vector<PageHost*>& WindowHosts() {
+  static auto* hosts = new std::vector<PageHost*>();
+  return *hosts;
+}
+
+// Every host: the profiles' and the extensions' windows.
+std::vector<PageHost*> AllHosts() {
+  std::vector<PageHost*> all;
+  for (auto& [profile, host] : Hosts()) {
+    all.push_back(host);
+  }
+  all.insert(all.end(), WindowHosts().begin(), WindowHosts().end());
+  return all;
+}
+
+// The Browser closed (Chrome quits, or an extension's window lost its last page): its profile gets a new one if a
+// page asks again. The host itself stays (it is still in the model's observer list while this runs); a few bytes,
+// once per Browser.
 void PageHost::OnTabStripModelDestroyed(TabStripModel* model) {
   for (auto it = Hosts().begin(); it != Hosts().end(); ++it) {
     if (it->second == this) {
@@ -1106,13 +1353,14 @@ void PageHost::OnTabStripModelDestroyed(TabStripModel* model) {
       break;
     }
   }
+  std::erase(WindowHosts(), this);
   browser_ = nullptr;
   placeholder_ = nullptr;
 }
 
 // The page's tab in its host Browser, or nullptr.
 PageHost* HostOf(content::WebContents* contents) {
-  for (auto& [profile, host] : Hosts()) {
+  for (PageHost* host : AllHosts()) {
     if (host->browser() && host->browser()->GetTabStripModel()->GetIndexOfWebContents(contents) != TabStripModel::kNoTab) {
       return host;
     }
@@ -1127,9 +1375,8 @@ void PageActivation(content::WebContents* contents, bool by_page) {
   }
 }
 
-// Keys in Cra's pages (patches/cra-keys.patch), as CEF's OnPreKeyEvent and OnKeyEvent gave them: Cra's
-// reserved shortcuts before the page, the rest after it; what both leave goes to the menu bar (⌘C, ⌘V, ⌘Z are
-// Edit menu items sent to the page).
+// Keys in Cra's pages (patches/cra-keys.patch): Cra's reserved shortcuts before the page, the rest after it; what
+// both leave goes to the menu bar (⌘C, ⌘V, ⌘Z are Edit menu items sent to the page).
 int KeyEvent(content::WebContents* contents, const input::NativeWebKeyboardEvent& event, bool unhandled) {
   CraBrowser* browser = BrowserFor(contents);
   // A page's DevTools: their keys are the page's, as in Chrome, where the frontend sits in the page's window (⌥⌘I
@@ -1181,13 +1428,17 @@ CraBrowser* DownloadPage(download::DownloadItem* item) {
   return it == LastPages().end() ? nil : it->second;
 }
 
-// A download's progress, for the page that started it (the CEF bridge's OnDownloadUpdated).
-void ReportDownload(download::DownloadItem* item) {
+// A download's progress, for the page that started it, and its leaving Chrome's list (`removed`, GitHub #1382).
+void ReportDownload(download::DownloadItem* item, bool removed) {
   CraBrowser* browser = DownloadPage(item);
   if (!browser) {
     return;
   }
   if (browser.isAgent) {
+    // An agent's download is its own to finish; the cancel before a removal already reached it.
+    if (removed) {
+      return;
+    }
     [browser agentDownloadItem:item];
     return;
   }
@@ -1213,6 +1464,9 @@ void ReportDownload(download::DownloadItem* item) {
     default:
       info.state = CraDownloadStateInProgress;
   }
+  if (removed) {
+    info.state = CraDownloadStateRemoved;
+  }
   [browser.delegate browser:browser didUpdateDownload:info];
 }
 
@@ -1233,6 +1487,15 @@ void DownloadPath(download::DownloadItem* item,
   }
   NSString* profile = browser && !browser.isIncognito ? browser.profilePath : nil;
   NSString* name = NS(suggested.BaseName().value());
+  // An extension's chrome.downloads.download names folders below the Downloads directory ("Folder/Sub/file.jpg",
+  // #1982): the app gets the path below Chrome's download folder, and saves in those folders below its own.
+  if (content::BrowserContext* context = content::DownloadItemUtils::GetBrowserContext(item)) {
+    base::FilePath relative;
+    if (DownloadPrefs::FromBrowserContext(context)->DownloadPath().AppendRelativePath(suggested, &relative) &&
+        !relative.empty()) {
+      name = NS(relative.value());
+    }
+  }
   __block base::OnceCallback<void(std::optional<base::FilePath>)> answer = std::move(done);
   g_download_destination_handler(profile, name.length ? name : @"download", ^(NSString* path) {
     if (answer) {
@@ -1241,8 +1504,7 @@ void DownloadPath(download::DownloadItem* item,
   });
 }
 
-// A page's permission request (patches/cra-permissions.patch): the app asks, as from the CEF bridge's
-// OnShowPermissionPrompt. nullptr for a page that isn't Cra's.
+// A page's permission request (patches/cra-permissions.patch): the app asks. nullptr for a page that isn't Cra's.
 std::unique_ptr<permissions::PermissionPrompt> MakeCraPrompt(content::WebContents* contents,
                                                              permissions::PermissionPrompt::Delegate* delegate) {
   CraBrowser* browser = BrowserFor(contents);
@@ -1295,8 +1557,29 @@ bool AskExtensionInstall(std::unique_ptr<ExtensionInstallPromptShowParams>& show
       });
 }
 
-// Element fullscreen (patches/cra-fullscreen-status.patch): Cra's window shows it, as from CEF's
-// OnFullscreenModeChange; the page then lays out at its new size.
+// Chrome's "Save password?" for a page of Cra's (patches/cra-password-save-prompt.patch): the app asks in Arc's sheet
+// over the page's window when it takes the prompt (#1513). A page that isn't Cra's, every other password bubble, and
+// an app older than the hook get Chrome's bubble.
+bool AskPasswordSave(content::WebContents* contents, bool user_action) {
+  CraBrowser* browser = BrowserFor(contents);
+  if (![browser.delegate respondsToSelector:@selector(browser:asksPasswordSave:completion:)]) {
+    return false;
+  }
+  CraBrowser* __weak weak = browser;
+  return cra::TakePasswordPrompt(
+      contents, user_action,
+      ^cra::PasswordPromptWithdraw(content::WebContents*, NSDictionary<NSString*, id>* prompt,
+                                   void (^answer)(NSInteger)) {
+        CraBrowser* page = weak;
+        if (!page) {
+          return nil;
+        }
+        return [page.delegate browser:page asksPasswordSave:prompt completion:answer];
+      });
+}
+
+// Element fullscreen (patches/cra-fullscreen-status.patch): Cra's window shows it; the page then lays out at its new
+// size.
 bool PageFullscreen(content::WebContents* contents, bool enter) {
   CraBrowser* browser = BrowserFor(contents);
   if (!browser) {
@@ -1427,7 +1710,7 @@ void TidySeparators(ui::SimpleMenuModel* model) {
   }
 }
 
-// Arc's page menus are Chrome's with a few changes (Arc 1.172; the CEF bridge's MakeArcMenu says which).
+// Arc's page menus are Chrome's with a few changes (Arc 1.172).
 void BuildArcMenu(content::WebContents* contents, const content::ContextMenuParams& params, ui::SimpleMenuModel* model) {
   CraBrowser* page = BrowserFor(contents);
   if (!page) {
@@ -1521,6 +1804,13 @@ bool PageMenuCommand(content::WebContents* contents, const content::ContextMenuP
       [delegate browser:page requestsWindowWithURL:link kind:kind];
       return true;
     }
+    // Translate to <language>: the app picks the translator, as for its translate popover (on the Mac, #1201).
+    case IDC_CONTENT_CONTEXT_TRANSLATE:
+      if (![delegate respondsToSelector:@selector(browserRequestsPageTranslation:)]) {
+        return false;
+      }
+      [delegate browserRequestsPageTranslation:page];
+      return true;
     case kMenuCaptureImage:
       if ([delegate respondsToSelector:@selector(browser:requestsCaptureOfImageAt:)]) {
         [delegate browser:page requestsCaptureOfImageAt:NSMakePoint(params.x, params.y)];
@@ -1538,7 +1828,11 @@ bool PageMenuCommand(content::WebContents* contents, const content::ContextMenuP
     case IDC_CONTENT_CONTEXT_INSPECTELEMENT:
       [page showDevToolsInspectingPoint:NSMakePoint(params.x, params.y)];
       return true;
+    // Chrome runs the rest. Some act on its Browser's active tab (Reload is chrome::Reload(GetBrowser())), which
+    // follows the page Cra focuses; a right-click leaves a window that isn't key as it is, so Reload in a Little
+    // Window on another display reloaded the browser window's page (#1979). The page right-clicked is the one.
     default:
+      [page makeChromeActiveTab];
       return false;
   }
 }
@@ -1559,7 +1853,7 @@ bool PageMenuShow(content::WebContents* contents, RenderViewContextMenuBase* men
   return !page.suppressesContextMenu;
 }
 
-// Another launch handed its command line over: its URLs go to the app, as from CEF's OnAlreadyRunningAppRelaunch.
+// Another launch handed its command line over: its URLs go to the app.
 void Relaunch(const base::CommandLine& command_line) {
   NSMutableArray<NSString*>* urls = [NSMutableArray array];
   for (const auto& arg : command_line.GetArgs()) {
@@ -1595,6 +1889,39 @@ bool IsClosing(BrowserWindowInterface* browser) {
   return !browser || browser->IsDeleteScheduled() || UnloadController::From(browser)->is_attempting_to_close_browser();
 }
 
+// A host's WebViews attach no page (cra_hosted_page.h): a page Chrome puts in front there (a link opened in a new
+// tab) drew into the never-shown window from then on, and its Cra tab stayed blank (GitHub #469).
+void AttachNoPages(BrowserWindowInterface* browser) {
+  if (views::Widget* widget = views::Widget::GetWidgetForNativeWindow(browser->GetWindow()->GetNativeWindow())) {
+    widget->SetNativeWindowProperty(views::kCraPageHostWindow, widget);
+  }
+}
+
+// A window that becomes a host with pages already in it (StrayWindows::TakePages): the one Chrome had in front is
+// attached to the window's view, and AttachNoPages only stops the next one. It stayed there, in a window that is
+// never shown, so its Cra tab never drew: hidden, no frames (GitHub #1269, 0.1.66). Its WebViews let go of the
+// window's pages before Cra takes them; they attach none again.
+void DetachPages(BrowserWindowInterface* browser) {
+  views::Widget* widget = views::Widget::GetWidgetForNativeWindow(browser->GetWindow()->GetNativeWindow());
+  TabStripModel* tabs = browser->GetTabStripModel();
+  std::vector<views::View*> queue = {widget ? widget->GetRootView() : nullptr};
+  while (!queue.empty()) {
+    views::View* view = queue.back();
+    queue.pop_back();
+    if (!view) {
+      continue;
+    }
+    if (auto* web = views::AsViewClass<views::WebView>(view);
+        web && web->web_contents() &&
+        tabs->GetIndexOfWebContents(web->web_contents()) != TabStripModel::kNoTab) {
+      web->SetWebContents(nullptr);
+    }
+    for (views::View* child : view->children()) {
+      queue.push_back(child);
+    }
+  }
+}
+
 // The profile's host, or nullptr while Chrome shuts down. A page added to a host that was closing stayed in its tab
 // strip when Chrome deleted it, after its window's features had gone: ExclusiveAccessManager::OnTabClosing on a null
 // manager from ~Browser (0.1.44 crash reports). A closing host is left to close; a new one takes the page.
@@ -1612,11 +1939,7 @@ PageHost* HostFor(Profile* profile) {
   g_making_host = true;
   BrowserWindowInterface* browser = CreateBrowserWindow(BrowserWindowCreateParams(*profile, false));
   g_making_host = false;
-  // Its WebViews attach no page (cra_hosted_page.h): a page Chrome puts in front here (a link opened in a new
-  // tab) drew into this never-shown window from then on, and its Cra tab stayed blank (GitHub #469).
-  if (views::Widget* widget = views::Widget::GetWidgetForNativeWindow(browser->GetWindow()->GetNativeWindow())) {
-    widget->SetNativeWindowProperty(views::kCraPageHostWindow, widget);
-  }
+  AttachNoPages(browser);
   auto* host = new PageHost(browser);
   Hosts()[profile] = host;
   return host;
@@ -1657,7 +1980,7 @@ void FloatOverFullScreenSpaces(NSWindow* window) {
 }
 
 bool IsHost(BrowserWindowInterface* browser) {
-  for (auto& [profile, host] : Hosts()) {
+  for (PageHost* host : AllHosts()) {
     if (host->browser() == browser) {
       return true;
     }
@@ -1665,11 +1988,12 @@ bool IsHost(BrowserWindowInterface* browser) {
   return false;
 }
 
-// Chrome windows Cra didn't make (the CEF bridge's stray page handling): a normal one, which Chrome opens for an
-// extension's windows.create or a welcome page after an extension loads, is never shown; its page becomes a
-// Cra tab through the app's stray page handler and the window closes. One with only a blank page (an extension's
-// windows.create({url: "about:blank"}), to fill later) has nothing to adopt and stays, unseen, so the extension's
-// window id keeps working (GitHub #578). A popup one (windows.create type popup) stays Chrome's window, as in Arc.
+// Chrome windows Cra didn't make: a normal one, which Chrome opens for an extension's windows.create or a welcome
+// page after an extension loads, is never shown. Its page becomes a Cra tab and the window stays, unseen, as that
+// page's host, so the extension's window id names the window its tab is in; the window closes with its last page
+// (GitHub #1269). One with only a blank page (an extension's windows.create({url: "about:blank"}), to fill later) has
+// nothing to adopt and stays, unseen, so the extension's window id keeps working (GitHub #578). A popup one
+// (windows.create type popup) stays Chrome's window, as in Arc.
 class StrayWindows : public BrowserCollectionObserver, public TabStripModelObserver {
  public:
   void Start() {
@@ -1754,6 +2078,14 @@ class StrayWindows : public BrowserCollectionObserver, public TabStripModelObser
       [g_host_windows removeObject:window];
       window.excludedFromWindowsMenu = NO;
       window.sharingType = NSWindowSharingReadOnly;
+      // Through the widget, not the window: a worker's DevTools (chrome://extensions ▸ Inspect views ▸ service worker)
+      // can't dock, so Chrome showed it while it was still made (DevToolsWindow::ScheduleShow), before this, at the
+      // alpha 0 MakeHostWindow gave it. Showing before its first frame, Chrome kept that 0 to put back when the frame
+      // came (kAlphaInsteadOfCATransaction), over the 1 set on the window here: the window took the keys and was
+      // never seen (GitHub #1823). The widget's opacity is the one Chrome puts back.
+      if (views::Widget* widget = views::Widget::GetWidgetForNativeWindow(gfx::NativeWindow(window))) {
+        widget->SetOpacity(1.f);
+      }
       window.alphaValue = 1;
       window.ignoresMouseEvents = NO;
       return;
@@ -1770,10 +2102,13 @@ class StrayWindows : public BrowserCollectionObserver, public TabStripModelObser
       return;
     }
     TabStripModel* tabs = browser->GetTabStripModel();
-    NSString* profile = ProfileFolder(browser->GetProfile());
+    tabs->RemoveObserver(this);
     bool blank_only = true;
+    std::vector<content::WebContents*> pages;
+    std::vector<content::WebContents*> empty_tabs;
     for (int i = 0; i < tabs->count(); ++i) {
-      std::string url = tabs->GetWebContentsAt(i)->GetVisibleURL().spec();
+      content::WebContents* page = tabs->GetWebContentsAt(i);
+      std::string url = page->GetVisibleURL().spec();
       // A blank page: what an extension's windows.create({url: "about:blank"}) starts with, to fill it later.
       if (url.empty() || url == url::kAboutBlankURL) {
         continue;
@@ -1781,20 +2116,54 @@ class StrayWindows : public BrowserCollectionObserver, public TabStripModelObser
       blank_only = false;
       // Chrome's own empty tab (after a Web Store install): nobody asked for it.
       if (base::StartsWith(url, "chrome://newtab") || base::StartsWith(url, "chrome://new-tab-page")) {
+        empty_tabs.push_back(page);
         continue;
       }
-      if (g_stray_page_handler) {
-        g_stray_page_handler(NS(url), profile);
-      }
+      pages.push_back(page);
     }
-    tabs->RemoveObserver(this);
-    // Only blank pages: the window stays, unseen, for the extension that made it, as the CEF bridge kept it (GitHub
-    // #578). Closed, the id windows.create gave back named no window: windows.get, tabs.query and tabs.create on it
-    // all failed, and windows.getAll never listed it.
+    // Only blank pages: the window stays, unseen, for the extension that made it (GitHub #578). Closed, the id
+    // windows.create gave back named no window: windows.get, tabs.query and tabs.create on it all failed, and
+    // windows.getAll never listed it.
     if (blank_only && tabs->count() > 0) {
       return;
     }
-    browser->GetWindow()->Close();
+    // A page opened by a page (a ⇧-clicked link, which Chromium puts in a window of its own when Shift-click Peek is
+    // off): Chrome makes the clicked page's tab its opener, where an extension's windows.create leaves none. It goes
+    // where the stray handler puts it, on the window's profile: a new incognito window for an incognito page (GitHub
+    // #907). Engine -14 to -15 (0.1.66) hosted it here as an extension's window, so it skipped the stray handler and
+    // no new incognito window opened for it (incognito-shift-click-stays-private).
+    bool opened_by_a_page = false;
+    for (int i = 0; i < tabs->count(); ++i) {
+      if (tabs->GetOpenerOfTabAt(i)) {
+        opened_by_a_page = true;
+      }
+    }
+    if (pages.empty() || !g_extension_tab_handler || opened_by_a_page) {
+      NSString* profile = ProfileFolder(browser->GetProfile());
+      for (content::WebContents* page : pages) {
+        if (g_stray_page_handler) {
+          g_stray_page_handler(NS(page->GetVisibleURL().spec()), profile);
+        }
+      }
+      browser->GetWindow()->Close();
+      return;
+    }
+    // A page: the window stays and hosts it where it is, unseen, and the page becomes a Cra tab, as an extension's
+    // tabs.create page does (GitHub #292). It isn't loaded again, and the window id windows.create gave back lists
+    // the tab the page runs in: tabs.query({windowId}), windows.get and tabs.create({windowId}) work on it, as in
+    // Chrome. Cra made the page a new tab of its own and closed the window, so an extension that looks its tab up
+    // by the window's id (Trezor Connect's, in wallets such as Rabby) never found it (GitHub #1269).
+    content::WebContents* active = tabs->GetActiveWebContents();
+    for (content::WebContents* empty : empty_tabs) {
+      chrome::CloseWebContents(browser.get(), empty, false);
+    }
+    AttachNoPages(browser.get());
+    DetachPages(browser.get());
+    auto* host = new PageHost(browser.get(), /*own_window=*/true);
+    WindowHosts().push_back(host);
+    for (content::WebContents* page : pages) {
+      host->AdoptOwnPage(page, /*background=*/page != active);
+    }
   }
 
   base::ScopedObservation<GlobalBrowserCollection, BrowserCollectionObserver> observation_{this};
@@ -1838,7 +2207,7 @@ NSString* ManagedAuthServerAllowlist() {
 //
 // With --remote-debugging-pipe Chrome reads protocol messages from fd 3 and writes replies to fd 4,
 // NUL-terminated. Chrome runs in this process, so Cra holds the other ends: a trusted client with no port open
-// to anyone else (the CEF bridge's, as it was).
+// to anyone else.
 int g_cdp_write_fd = -1;
 dispatch_source_t g_cdp_read_source;
 NSMutableData* g_cdp_buffer = nil;
@@ -1935,7 +2304,7 @@ namespace cra {
 
 // Chrome closes its windows at quit: the hidden ones leave Cra's windows first.
 void DetachHostWindows() {
-  for (auto& [profile, host] : Hosts()) {
+  for (PageHost* host : AllHosts()) {
     NSWindow* hidden = host->window();
     [hidden.parentWindow removeChildWindow:hidden];
   }
@@ -1958,7 +2327,7 @@ void StopBridge() {
 // MARK: Links Cra opens its own way
 
 // The last click (left mouse-up) or Return in any window, for the link Chromium opens a moment after it: where it
-// landed and the keys held (the CEF bridge's CraNoteLastPress). Set in -[CraApplication sendEvent:].
+// landed and the keys held. Set in -[CraApplication sendEvent:].
 NSWindow* __weak g_last_press_window = nil;
 // The page that took the focus last (pageFocused).
 CraBrowser* __weak g_last_focused_page = nil;
@@ -2079,10 +2448,66 @@ GURL LinkHandlerPage(content::WebContents* contents, const GURL& url) {
   return page.SchemeIsHTTPOrHTTPS() ? page : GURL();
 }
 
-// patches/cra-links.patch: a link a page of Cra's opens elsewhere than its own tab, in the CEF bridge's order
-// (OnBeforePopup): another app's address, a Little Window, a split pane, then a Peek for a clicked target=_blank
-// link (Shift-click: Chrome's new window). window.open with features (a sign-in pop-up) stays a pop-up.
-bool LinkOpen(content::WebContents* source, const GURL& gurl, WindowOpenDisposition disposition, bool user_gesture) {
+// A click that opens a page in a Peek (GitHub #2103). Chromium counts a page a click on a link of the same site opened
+// as activated by that click, as a ⌘-clicked tab is, so its video may start with sound (YouTube's watch page autoplays).
+// A Peek loads the link afresh, as if typed, so its page had no click and its video stayed paused. The click, when it
+// carries over by Chromium's rule, waits here for the Peek's first load of that address (loadURL:), which the app makes
+// during the delegate's answer or just after it; a spare page or the filter lists' wait loads it a moment later.
+struct PeekClick {
+  GURL url;
+  base::TimeTicks at;
+};
+
+PeekClick& PendingPeekClick() {
+  static base::NoDestructor<PeekClick> click;
+  return *click;
+}
+
+// NavigationRequest's ShouldPropagateUserActivation: a click carries over from a page to the same host or the same
+// site, over http(s) only.
+bool ClickCarriesOver(const url::Origin& from, const GURL& to) {
+  if ((from.scheme() != "http" && from.scheme() != "https") || !to.SchemeIsHTTPOrHTTPS()) {
+    return false;
+  }
+  if (from.host() == to.host()) {
+    return true;
+  }
+  using net::registry_controlled_domains::GetDomainAndRegistry;
+  using net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES;
+  std::string from_site = GetDomainAndRegistry(from, INCLUDE_PRIVATE_REGISTRIES);
+  return !from_site.empty() && from_site == GetDomainAndRegistry(to, INCLUDE_PRIVATE_REGISTRIES);
+}
+
+// Before the app is asked whether `url` peeks: a click in `source`'s page that carries over waits for that load.
+void NotePeekClick(content::WebContents* source, const GURL& url, bool user_gesture) {
+  PendingPeekClick() = PeekClick();
+  if (user_gesture && ClickCarriesOver(source->GetPrimaryMainFrame()->GetLastCommittedOrigin(), url)) {
+    PendingPeekClick() = PeekClick{url, base::TimeTicks::Now()};
+  }
+}
+
+// The load of `url` a click waits for, once, within a few seconds of the click.
+bool TakePeekClick(const GURL& url) {
+  PeekClick& click = PendingPeekClick();
+  if (!click.url.is_valid() || click.url != url) {
+    return false;
+  }
+  bool fresh = base::TimeTicks::Now() - click.at < base::Seconds(5);
+  click = PeekClick();
+  return fresh;
+}
+
+// patches/cra-links.patch: a link a page of Cra's opens elsewhere than its own tab, in this order: another app's
+// address, a Little Window, a split pane, then a Peek for a clicked target=_blank link (Shift-click: Chrome's new
+// window). window.open with features (a sign-in pop-up) stays a pop-up. `keeps_opener`: a page window.open made
+// without noopener, which its opener holds and goes on using (Dropbox's Print opens its print page so). The page's
+// window says whether it stays a pop-up instead (a Little Window's does: loading it in place replaced the opener
+// itself, #1335). A target=_blank link has no opener (Chrome's noopener default), so it never asks.
+bool LinkOpen(content::WebContents* source,
+              const GURL& gurl,
+              WindowOpenDisposition disposition,
+              bool user_gesture,
+              bool keeps_opener) {
   CraBrowser* page = BrowserFor(source);
   if (!page || g_quitting) {
     return false;
@@ -2099,14 +2524,26 @@ bool LinkOpen(content::WebContents* source, const GURL& gurl, WindowOpenDisposit
   if (OpensLittleWindow(page, url, disposition, user_gesture) || OpensSplitPane(page, url, disposition, user_gesture)) {
     return true;
   }
+  if (keeps_opener && disposition == WindowOpenDisposition::kNewForegroundTab &&
+      [page.delegate respondsToSelector:@selector(browser:keepsOpenedPageForURL:)] &&
+      [page.delegate browser:page keepsOpenedPageForURL:url]) {
+    return false;
+  }
   bool peek_kind = disposition == WindowOpenDisposition::kNewForegroundTab ||
                    disposition == WindowOpenDisposition::kNewWindow;
-  return user_gesture && peek_kind &&
-         [page.delegate respondsToSelector:@selector(browser:opensPeekForURL:shiftClick:newTab:)] &&
-         [page.delegate browser:page
-                opensPeekForURL:url
-                     shiftClick:disposition == WindowOpenDisposition::kNewWindow
-                         newTab:disposition == WindowOpenDisposition::kNewForegroundTab];
+  if (!user_gesture || !peek_kind ||
+      ![page.delegate respondsToSelector:@selector(browser:opensPeekForURL:shiftClick:newTab:)]) {
+    return false;
+  }
+  NotePeekClick(source, gurl, user_gesture);
+  bool peeks = [page.delegate browser:page
+                      opensPeekForURL:url
+                           shiftClick:disposition == WindowOpenDisposition::kNewWindow
+                               newTab:disposition == WindowOpenDisposition::kNewForegroundTab];
+  if (!peeks) {
+    PendingPeekClick() = PeekClick();
+  }
+  return peeks;
 }
 
 // Another app's address, or Cra's cra-boost:, from a page of Cra's: Cra's app asks about it (AppLinkPrompt). cra:
@@ -2146,9 +2583,8 @@ bool ExternalProtocol(content::WebContents* contents,
   return AskAppLink(page, contents, url, user_gesture, initiating_origin);
 }
 
-// A page of Cra's own navigation, before its request goes out (the CEF bridge's OnBeforeBrowse): a clicked link
-// that opens in a Peek, or a page Cra shows in its WebKit engine (ProtectedMediaSites: a sign-in's one-time code
-// isn't spent here).
+// A page of Cra's own navigation, before its request goes out: a clicked link that opens in a Peek, or a page Cra
+// shows in its WebKit engine (ProtectedMediaSites: a sign-in's one-time code isn't spent here).
 class CraNavigationThrottle : public content::NavigationThrottle {
  public:
   explicit CraNavigationThrottle(content::NavigationThrottleRegistry& registry)
@@ -2170,23 +2606,43 @@ class CraNavigationThrottle : public content::NavigationThrottle {
         !handle->GetWebContents()->GetController().IsInitialNavigation() &&
         ui::PageTransitionCoreTypeIs(transition, ui::PAGE_TRANSITION_LINK) &&
         !(transition & ui::PAGE_TRANSITION_FORWARD_BACK) &&
-        [page.delegate respondsToSelector:@selector(browser:opensPeekForURL:shiftClick:newTab:)] &&
-        [page.delegate browser:page opensPeekForURL:url shiftClick:NO newTab:NO]) {
-      return CANCEL_AND_IGNORE;
+        [page.delegate respondsToSelector:@selector(browser:opensPeekForURL:shiftClick:newTab:)]) {
+      NotePeekClick(handle->GetWebContents(), handle->GetURL(), true);
+      if ([page.delegate browser:page opensPeekForURL:url shiftClick:NO newTab:NO]) {
+        return CANCEL_AND_IGNORE;
+      }
+      PendingPeekClick() = PeekClick();
     }
-    if ([page.delegate respondsToSelector:@selector(browser:handsOffNavigationToURL:method:)] &&
-        [page.delegate browser:page handsOffNavigationToURL:url method:handle->IsPost() ? @"POST" : @"GET"]) {
-      return CANCEL_AND_IGNORE;
+    return HandsOff(handle, url) ? CANCEL_AND_IGNORE : PROCEED;
+  }
+
+  // A server's redirect to a page Cra shows in WebKit (spotify.com sends a typed address on to open.spotify.com, #1437):
+  // it moves there before the redirected request goes out, as a link to it does. Chromium asked only at the start, and
+  // Spotify's player then stayed in Chromium, where its licence server turns Widevine away and every track skips.
+  ThrottleCheckResult WillRedirectRequest() override {
+    content::NavigationHandle* handle = navigation_handle();
+    if (!handle->IsInPrimaryMainFrame()) {
+      return PROCEED;
     }
-    return PROCEED;
+    return HandsOff(handle, NS(handle->GetURL().spec())) ? CANCEL_AND_IGNORE : PROCEED;
   }
 
   const char* GetNameForLogging() override { return "CraNavigationThrottle"; }
+
+ private:
+  // The page's tab takes the navigation to the other engine (ProtectedMediaSites.handoff): true when it did.
+  bool HandsOff(content::NavigationHandle* handle, NSString* url) {
+    CraBrowser* page = BrowserFor(handle->GetWebContents());
+    return page && [page.delegate respondsToSelector:@selector(browser:handsOffNavigationToURL:method:)] &&
+           [page.delegate browser:page handsOffNavigationToURL:url method:handle->IsPost() ? @"POST" : @"GET"];
+  }
 };
 
 void AddNavigationThrottles(content::NavigationThrottleRegistry& registry) {
   if (BrowserFor(registry.GetNavigationHandle().GetWebContents())) {
     registry.AddThrottle(std::make_unique<CraNavigationThrottle>(registry));
+  } else {
+    cra::AddWebAppNavigationThrottle(registry);
   }
 }
 
@@ -2213,6 +2669,8 @@ void RunReadyBlocks() {
   g_download_path = &DownloadPath;
   g_permission_prompt = &MakeCraPrompt;
   g_extension_install_prompt = &AskExtensionInstall;
+  g_password_prompt = &AskPasswordSave;
+  g_password_prompt_close = &cra::ClosePasswordPrompt;
   g_page_fullscreen = &PageFullscreen;
   g_page_is_fullscreen = &PageIsFullscreen;
   g_target_url = &TargetURL;
@@ -2232,13 +2690,14 @@ void RunReadyBlocks() {
   g_navigation_throttles = &AddNavigationThrottles;
   g_download_intercept = &DownloadIntercept;
   g_closing_without_asking = &ClosingWithoutAsking;
-  // Cra's app holds a request from a tab behind until its tab shows (BrowserManager, PermissionAsk), as on CEF.
+  // Cra's app holds a request from a tab behind until its tab shows (BrowserManager, PermissionAsk).
   permissions::cra::g_asks_from_any_tab = [](content::WebContents* contents) { return BrowserFor(contents) != nil; };
   MediaCaptureDevicesDispatcher::GetInstance()->GetMediaStreamCaptureIndicator()->AddObserver(&Captures());
   blocked_content::PopupBlockerTabHelper::SetCraListChangedCallback(base::BindRepeating(&BlockedPopupsChanged));
   StartDownloads(&ReportDownload);
   Strays().Start();
   StartProfilePrefs();
+  StartSidebarBookmarks();
   g_keep_alive = new ScopedKeepAlive(KeepAliveOrigin::APP_CONTROLLER, KeepAliveRestartOption::DISABLED);
   g_ready = true;
   NSArray<void (^)(void)>* blocks = g_ready_blocks;
@@ -2376,6 +2835,9 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   NSView* _container;
   // The page's empty document draws in Arc's canvas colour until it first draws something of its own (#712).
   BOOL _canvasBase;
+  // While a page left by a navigation hands over to the next one, until the next draws: the colour of the page left
+  // (handoverColor), shown instead of Arc's canvas (#2070).
+  std::optional<SkColor> _gapColor;
   raw_ptr<content::WebContents> _contents;
   std::unique_ptr<PageObserver> _observer;
   std::unique_ptr<DevToolsFrontendObserver> _devToolsFrontend;
@@ -2402,6 +2864,7 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   BOOL _pendingFocus;
   // The saved back and forward list the page opens with (GitHub #273), until it has gone in.
   NSDictionary<NSString*, id>* _pendingHistory;
+  __weak CraBrowser* _duplicateSource;
   // An extension's side panel page (initWithFrame:extensionSidePanelURL:…).
   BOOL _sidePanel;
   // A spare page's contents, made ahead and kept out of the tab strip (so out of extensions' sight) until a tab
@@ -2414,7 +2877,7 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   NSWindow* _devToolsHost;
   // The frontend's view, wherever the app put it (its window, or a card while docked).
   NSView* __weak _devToolsFrontendView;
-  // An agent page (MCP) renders while never on screen, as the CEF bridge's windowless page did.
+  // An agent page (MCP) renders while never on screen.
   base::ScopedClosureRunner _agentCapture;
   // The identifiers of the document-start scripts installed in the page, and the generation they're from (#845).
   NSMutableArray<NSString*>* _documentStartIdentifiers;
@@ -2449,9 +2912,9 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
 }
 
 - (instancetype)initAgentWithURL:(NSString*)url profilePath:(NSString*)profilePath {
-  self = [self initWithFrame:NSMakeRect(0, 0, 1280, 800) url:url delegate:nil incognito:NO profilePath:profilePath history:nil];
+  // Set before initWithFrame: so synchronous profile hits apply agent muting and capturer setup in contentsCreated:.
   _isAgent = YES;
-  return self;
+  return [self initWithFrame:NSMakeRect(0, 0, 1280, 800) url:url delegate:nil incognito:NO profilePath:profilePath history:nil];
 }
 
 - (instancetype)initWithFrame:(NSRect)frame
@@ -2473,6 +2936,18 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
                      delegate:(id<CraBrowserDelegate>)delegate
                     incognito:(BOOL)incognito
                   profilePath:(NSString*)profilePath
+                  duplicating:(CraBrowser*)source {
+  // Set before the designated init: it makes the page itself when the profile is already loaded
+  // (createPageInProfile:), which is where the source's state is copied.
+  _duplicateSource = source;
+  return [self initWithFrame:frame url:url delegate:delegate incognito:incognito profilePath:profilePath history:nil];
+}
+
+- (instancetype)initWithFrame:(NSRect)frame
+                          url:(NSString*)url
+                     delegate:(id<CraBrowserDelegate>)delegate
+                    incognito:(BOOL)incognito
+                  profilePath:(NSString*)profilePath
                       history:(NSDictionary<NSString*, id>*)history {
   self = [super init];
   if (!self) {
@@ -2487,7 +2962,7 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   _container = [[CraPageContainerView alloc] initWithFrame:frame];
   _container.wantsLayer = YES;
   _container.autoresizesSubviews = YES;
-  // The address it was asked for, until the page reports its own (as CEF does).
+  // The address it was asked for, until the page reports its own.
   _currentURL = url ?: @"";
   _currentTitle = @"";
   ++g_live_browsers;
@@ -2497,7 +2972,7 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
     return self;
   }
   _pendingURL = [url copy];
-  // Quitting: Chrome is tearing down (its profile manager may be gone); the page is never made, as with CEF.
+  // Quitting: Chrome is tearing down (its profile manager may be gone); the page is never made.
   if (g_quitting || !g_browser_process || !g_browser_process->profile_manager()) {
     return self;
   }
@@ -2542,11 +3017,20 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
     _spareContents = content::WebContents::Create(params);
     [self applySpareCanvas];
     [SparePages() addObject:self];
-    // Made: a tab can take it (SparePages.take), as the CEF bridge reports a spare once its browser exists.
+    // Made: a tab can take it (SparePages.take).
     _isCreated = YES;
     return;
   }
   std::unique_ptr<content::WebContents> made = content::WebContents::Create(params);
+  CraBrowser* source = _duplicateSource;
+  _duplicateSource = nil;
+  if (source && source->_contents && source->_contents->GetBrowserContext() == profile &&
+      source->_contents->GetLastCommittedURL() == GURL(UTF8(_pendingURL))) {
+    // As in WebContentsImpl::Clone, CopyStateFrom clones each session storage namespace
+    // independently. Keep Cra's initial visibility and install the copy before any load.
+    made->GetController().CopyStateFrom(&source->_contents->GetController(), /*needs_reload=*/true);
+    _pendingURL = nil;
+  }
   [self applyCanvasBaseTo:made.get()];
   if (_sidePanel) {
     extensions::SetViewType(made.get(), extensions::mojom::ViewType::kExtensionSidePanel);
@@ -2566,13 +3050,16 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   host->browser()->GetTabStripModel()->AppendWebContents(std::move(made), /*foreground=*/false);
   g_adding_own_page = false;
   [self contentsCreated:contents];
+  if (!_pendingURL && contents->GetController().NeedsReload()) {
+    contents->GetController().LoadIfNecessary();
+    return;
+  }
   if (_pendingHistory) {
     NSDictionary* history = _pendingHistory;
     _pendingHistory = nil;
     std::string error;
     int count = cra::RestorePageHistory(contents, UTF8(history[@"history"]), [history[@"index"] intValue], &error);
-    // Told a moment later, as the CEF bridge does: this can run while the page is still being made, before the
-    // app knows which tab it is.
+    // Told a moment later: this can run while the page is still being made, before the app knows which tab it is.
     NSString* failure = count > 0 ? nil : (error.empty() ? @"nothing restored" : NS(error));
     __weak CraBrowser* weakSelf = self;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -2603,6 +3090,11 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
 // Chrome's active tab follows the page Cra focuses, so extensions see the tab the user is on. A page Cra hosts
 // is never attached to Chrome's window (cra_hosted_page.h), so this moves nothing.
 - (void)makeChromeActiveTab {
+  // An extension's side panel is no tab in Chrome: a click in it leaves the page beside it active, which is the tab
+  // the panel's extension acts on (Muse from Meta's "Let Muse control this tab", GitHub #1182).
+  if (_sidePanel) {
+    return;
+  }
   PageHost* host = _contents ? HostOf(_contents) : nullptr;
   if (!host) {
     return;
@@ -2636,9 +3128,8 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   }
 }
 
-// Cra's scripts in every frame before the page's own (PageScript.swift), as the CEF bridge installed them: the
-// page agent runs new-document scripts only while its domain is enabled. Protocol messages run in order, so
-// they are in before the page's first load.
+// Cra's scripts in every frame before the page's own (PageScript.swift): the page agent runs new-document scripts
+// only while its domain is enabled. Protocol messages run in order, so they are in before the page's first load.
 - (void)installDocumentStartScripts {
   _documentStartGeneration = g_document_start_generation;
   if (!_documentStartIdentifiers) {
@@ -2716,8 +3207,9 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
     SetTabAudioMuted(contents, true, TabMutedReason::kAudioIndicator, std::string());
   }
   if (_isAgent) {
+    // stay_hidden=false keeps off-screen rendering active without holding a macOS display-sleep assertion while idle.
     _agentCapture = contents->IncrementCapturerCount(gfx::Size(1280, 800), /*stay_hidden=*/false,
-                                                     /*stay_awake=*/true, /*is_activity=*/false);
+                                                     /*stay_awake=*/false, /*is_activity=*/false);
   }
   // What the page did before Cra watched it (its first load starts inside AddAndReturnTabAt).
   [self pageAddressChanged];
@@ -2735,9 +3227,14 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   [self applyPageCanvasTo:contents->GetRenderWidgetHostView()];
   [self installDocumentStartScripts];
   __weak CraBrowser* weakSelf = self;
-  cra::WatchMediaSession(contents, ^(NSInteger state, bool controllable) {
-    [weakSelf pageMediaSession:(CraMediaSessionState)state controllable:controllable];
-  });
+  cra::WatchMediaSession(
+      contents,
+      ^(NSInteger state, bool controllable) {
+        [weakSelf pageMediaSession:(CraMediaSessionState)state controllable:controllable];
+      },
+      ^{
+        [weakSelf pageMediaSessionCall];
+      });
   if (_pendingFocus) {
     _pendingFocus = NO;
     [self setFocused:YES];
@@ -2766,14 +3263,49 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
     [_delegate browser:self didChangeCommittedLoad:NO];
   }
   [self pageAddressChanged];
+  [self beginHandover];
   // A new page: its colour isn't known until it reports one (CraBrowser.pageCanvasColor shows meanwhile).
   if ([_delegate respondsToSelector:@selector(browser:didReportBackgroundColor:)]) {
     [_delegate browser:self didReportBackgroundColor:@""];
   }
 }
 
-// The address the page shows (Chrome's visible URL: a typed address as its load starts), as CEF's
-// OnAddressChange reports it.
+// A navigation leaves the page on screen for another document. Until the next page first draws (pageFirstPaint), the
+// page area and the next page's empty document show the colour of the page left (handoverColor, CraCore's
+// PageHandover), not Arc's canvas or Chromium's white: a link from a light site to a dark one showed a white frame
+// first (#2070). Set as the navigation starts, before Chrome makes the next site's page, which takes the base colour
+// as it is made (RenderViewHostImpl::CreateRenderView); the page left has that colour already. The view the page
+// left is on gets it too: Chromium copies its colour to the next page's view (TakeFallbackContentFrom). A tab's
+// first page keeps the canvas (no colour yet).
+- (void)beginHandover {
+  std::optional<SkColor> color = ColorFromHex(self.handoverColor);
+  if (!color || !_contents) {
+    return;
+  }
+  _gapColor = color;
+  _canvasBase = YES;
+  _contents->SetPageBaseBackgroundColor(*color);
+  [self applyPageCanvasTo:_contents->GetRenderWidgetHostView()];
+}
+// The next page's own view (another site's, made for it) before it commits.
+- (void)pageReadyToCommit:(content::NavigationHandle*)handle {
+  if (_gapColor) {
+    if (content::RenderFrameHost* next = handle->GetRenderFrameHost()) {
+      [self applyPageCanvasTo:next->GetView()];
+    }
+  }
+}
+// A navigation that left nothing (a download, a 204, one stopped or replaced): the page stays, with its own base.
+- (void)endHandover {
+  if (_gapColor && _contents && !_contents->IsBeingDestroyed()) {
+    _gapColor.reset();
+    _canvasBase = NO;
+    _contents->SetPageBaseBackgroundColor(std::nullopt);
+    [self applyPageCanvasTo:_contents->GetRenderWidgetHostView()];
+  }
+}
+
+// The address the page shows (Chrome's visible URL: a typed address as its load starts).
 - (void)pageAddressChanged {
   if (!_contents) {
     return;
@@ -2798,6 +3330,9 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   if (_contents && _contents->IsBeingDestroyed()) {
     return;
   }
+  if (_contents && !handle->HasCommitted() && !handle->IsSameDocument() && !_contents->GetController().GetPendingEntry()) {
+    [self endHandover];
+  }
   if (handle->HasCommitted()) {
     if (!handle->IsSameDocument() && !_hasCommittedLoad) {
       _hasCommittedLoad = YES;
@@ -2805,8 +3340,19 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
         [_delegate browser:self didChangeCommittedLoad:YES];
       }
     }
+    if (handle->IsSameDocument() && [_delegate respondsToSelector:@selector(browser:didNavigateWithinPageToURL:replaced:)]) {
+      [_delegate browser:self didNavigateWithinPageToURL:NS(handle->GetURL().spec()) replaced:handle->DidReplaceEntry()];
+    }
   }
   [self pageAddressChanged];
+  // Back or Forward to an entry that already has its title sends no TitleWasSet (a page from the back/forward
+  // cache, or one that sets the same title again), so the tab kept the title of the page it left. After the
+  // address, so the title goes with the page it belongs to. A new entry has no title yet: GetTitle() would give
+  // its address until the page sets one.
+  content::NavigationEntry* entry = _contents ? _contents->GetController().GetLastCommittedEntry() : nullptr;
+  if (handle->HasCommitted() && entry && !entry->GetTitle().empty()) {
+    [self pageTitleChanged];
+  }
   int error = handle->GetNetErrorCode();
   if (error != net::OK && error != net::ERR_ABORTED) {
     [self pageProcessEvent:@"loadError" detail:[NSString stringWithFormat:@"%d", error] url:handle->GetURL()];
@@ -2870,6 +3416,13 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   }
 }
 
+// The call's microphone, camera or call actions changed (#1054): the sidebar player's card reads them again.
+- (void)pageMediaSessionCall {
+  if ([_delegate respondsToSelector:@selector(browserDidChangeMediaSessionCall:)]) {
+    [_delegate browserDidChangeMediaSessionCall:self];
+  }
+}
+
 - (BOOL)reportsMediaSession {
   return YES;
 }
@@ -2915,7 +3468,7 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   }
 }
 
-// The Picture in Picture video's time, from the page's media session (the CEF bridge's script sent "time:").
+// The Picture in Picture video's time, from the page's media session.
 - (void)pagePictureInPictureTime {
   double position = 0;
   double duration = 0;
@@ -3201,7 +3754,7 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
   if (!g_bundled_network_rules_expected.load() || !cra_blocker::Enabled().load()) {
     return NO;
   }
-  [CraCEFRuntime synchronizeBundledNetworkFilter];
+  [CraEngineRuntime synchronizeBundledNetworkFilter];
   constexpr char id[] = "nddccjlgchhhajchaphmkffkclfmcemb";
   Profile* profile = Profile::FromBrowserContext(_contents->GetBrowserContext())->GetOriginalProfile();
   auto* registry = extensions::ExtensionRegistry::Get(profile);
@@ -3267,8 +3820,13 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
   }
   _filterWaitingURL = nil;
   params.transition_type = ui::PAGE_TRANSITION_TYPED;
+  // A Peek's page, which the click that opened it activates as it would the tab it would have opened (#2103).
+  if (cra::TakePeekClick(params.url)) {
+    params.has_user_gesture = true;
+    params.was_activated = blink::mojom::WasActivatedOption::kYes;
+  }
   // A new navigation, counted before Chrome ends the load still under way (which tells the app the page stopped
-  // loading) and then starts this one: the app sees the new navigation's number first, as the CEF bridge has it.
+  // loading) and then starts this one: the app sees the new navigation's number first.
   ++_navigationStarts;
   _startCounted = YES;
   _contents->GetController().LoadURLWithParams(params);
@@ -3314,8 +3872,8 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
   }
 }
 
-// As CEF's SetFocus: the page's window becomes key (so a command bar panel that was key closes), then the
-// page takes the keys. A page not made yet takes them once it is.
+// The page's window becomes key (so a command bar panel that was key closes), then the page takes the keys. A page
+// not made yet takes them once it is.
 - (void)setFocused:(BOOL)focused {
   if (!focused) {
     return;
@@ -3362,6 +3920,20 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
   return _contents && _contents->IsAudioMuted();
 }
 
+- (void)handToUser {
+  if (!_isAgent) {
+    return;
+  }
+  // Whatever the agent was saving stops: what the page saves from now on goes to the user's Downloads.
+  [self cancelAgentDownload];
+  _isAgent = NO;
+  // The page renders as any tab's does: shown and hidden with Cra's container, not kept drawing off screen.
+  _agentCapture.RunAndReset();
+  if (_contents && !_audioMuted) {
+    SetTabAudioMuted(_contents, false, TabMutedReason::kAudioIndicator, std::string());
+  }
+}
+
 - (void)executeJavaScript:(NSString*)script {
   // Not yet: Cra's own world for its scripts. ExecuteJavaScript only runs on chrome:// pages; this one has
   // no such limit (Chrome's name for it says tests).
@@ -3385,15 +3957,14 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
     return;
   }
   // Closed as Chrome's ⌘W closes a tab (TabStripModel::CloseWebContentsAt): the page's beforeunload, pagehide and
-  // unload run first, then Chrome deletes it. Discord writes its sign-in back to localStorage on beforeunload
-  // (it takes it out while it thinks DevTools are open, which Cra's sidebar makes it think), and the forced close
-  // this replaced (no handlers, as CEF's CloseBrowser(true)) signed it out on every close (#705). It never asks
-  // "Leave site?", as Arc's tabs never do: the page is marked, and patches/cra-close-without-asking.patch answers
-  // Leave for it. Chrome's own timeouts end a page that hangs in its handlers; one still there after
-  // kCloseGiveUp is deleted outright. Deleting the page closes its DevTools too. It starts on the next turn, as
-  // CEF's close did: close can come from inside the page's own callbacks (a hidden page that answers from its
-  // navigation, and its owner closes it), and Chrome stops when a page is deleted while it tells its observers
-  // something (~WebContentsImpl, 0.1.44 crash reports).
+  // unload run first, then Chrome deletes it. Discord writes its sign-in back to localStorage on beforeunload (it
+  // takes it out while it thinks DevTools are open, which Cra's sidebar makes it think), and the forced close this
+  // replaced (no handlers) signed it out on every close (#705). It never asks "Leave site?", as Arc's tabs never do:
+  // the page is marked, and patches/cra-close-without-asking.patch answers Leave for it. Chrome's own timeouts end a
+  // page that hangs in its handlers; one still there after kCloseGiveUp is deleted outright. Deleting the page closes
+  // its DevTools too. It starts on the next turn: close can come from inside the page's own callbacks (a hidden page
+  // that answers from its navigation, and its owner closes it), and Chrome stops when a page is deleted while it
+  // tells its observers something (~WebContentsImpl, 0.1.44 crash reports).
   _contents->SetUserData(&kClosingWithoutAsking, std::make_unique<base::SupportsUserData::Data>());
   // This page stays until its contents go (pageDestroyed): the observer holds it weakly, and a page nobody
   // sees (MCP's windowless tab, an Easel's live page, Instant Links' search) is let go by its owner as it
@@ -3587,11 +4158,12 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
   if (!_contents) {
     return NO;
   }
-  auto it = Hosts().find(Profile::FromBrowserContext(_contents->GetBrowserContext()));
-  if (it == Hosts().end() || IsClosing(it->second->browser())) {
+  // The page's own host: a window an extension opened holds its pages (GitHub #1269).
+  PageHost* host = HostOf(_contents);
+  if (!host || IsClosing(host->browser())) {
     return NO;
   }
-  ExclusiveAccessManager* manager = ExclusiveAccessManager::From(it->second->browser());
+  ExclusiveAccessManager* manager = ExclusiveAccessManager::From(host->browser());
   KeyboardLockController* lock = manager ? manager->keyboard_lock_controller() : nullptr;
   return lock && lock->exclusive_access_tab() == _contents && lock->RequiresPressAndHoldEscToExit();
 }
@@ -3646,7 +4218,7 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
 }
 
 // Chrome made the page's DevTools window: its frontend moves into a borderless window of Cra's, which the app
-// docks in the page's card (as the CEF bridge's hidden window was).
+// docks in the page's card.
 - (void)devToolsOpened:(BrowserWindowInterface*)devtools {
   DevToolsWindow* window = DevToolsWindow::AsDevToolsWindow(devtools);
   content::WebContents* frontend = window ? window->GetDevToolsWebContents().get() : nullptr;
@@ -3820,7 +4392,7 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
   }
 }
 
-// The system print dialog, as CEF's Print: Chrome's print preview would hang off its never-shown window.
+// The system print dialog: Chrome's print preview would hang off its never-shown window.
 - (void)print {
   if (_contents) {
     printing::StartPrint(_contents, /*print_preview_disabled=*/true, /*has_selection=*/false);
@@ -3969,6 +4541,20 @@ static extensions::MenuItem* CraFindMenuItem(const extensions::MenuItem::OwnedLi
 }
 // "Always allow <origin> to open links of this type": kept in the page's profile as Chrome's external protocol dialog
 // keeps it (protocol_handler.allowed_origin_protocol_pairs), so that origin opens the app without asking (#785).
+- (void)prepareAppInstall:(void (^)(NSDictionary<NSString*, id>*))completion {
+  if (!_contents || !g_ready || g_quitting) {
+    completion(nil);
+    return;
+  }
+  cra::PrepareWebAppInstall(_contents, completion);
+}
+- (void)finishAppInstallNamed:(NSString*)name completion:(void (^)(NSString*))completion {
+  if (!_contents || g_quitting) {
+    completion(nil);
+    return;
+  }
+  cra::FinishWebAppInstall(_contents, name, completion);
+}
 - (void)allowAppLinkScheme:(NSString*)scheme fromOrigin:(NSString*)origin {
   url::Origin allowed = url::Origin::Create(GURL(base::SysNSStringToUTF8(origin)));
   if (!_contents || allowed.opaque() || !ExternalProtocolHandler::MayRememberAllowDecisionsForThisOrigin(&allowed)) {
@@ -4071,7 +4657,7 @@ static NSString* CraSiteAccessName(extensions::PermissionsManager::UserSiteAcces
 // 22 Nov). Only the colour before a frame: a page that paints nothing still paints white, as in Arc.
 - (void)applyPageCanvasTo:(content::RenderWidgetHostView*)view {
   if (view) {
-    view->SetBackgroundColor(PagesAreDark() ? SK_ColorBLACK : SK_ColorWHITE);
+    view->SetBackgroundColor(_gapColor.value_or(PagesAreDark() ? SK_ColorBLACK : SK_ColorWHITE));
   }
 }
 // A new page draws its empty document before its first page commits, and that frame stays on screen until the page
@@ -4084,7 +4670,7 @@ static NSString* CraSiteAccessName(extensions::PermissionsManager::UserSiteAcces
   if (!contents) {
     return;
   }
-  contents->SetPageBaseBackgroundColor(PagesAreDark() ? SK_ColorBLACK : SK_ColorWHITE);
+  contents->SetPageBaseBackgroundColor(_gapColor.value_or(PagesAreDark() ? SK_ColorBLACK : SK_ColorWHITE));
   [self applyPageCanvasTo:contents->GetRenderWidgetHostView()];
   _canvasBase = YES;
 }
@@ -4097,6 +4683,7 @@ static NSString* CraSiteAccessName(extensions::PermissionsManager::UserSiteAcces
 - (void)pageFirstPaint {
   if (_canvasBase && _contents && !_contents->IsBeingDestroyed()) {
     _canvasBase = NO;
+    _gapColor.reset();
     _contents->SetPageBaseBackgroundColor(std::nullopt);
     [self applyPageCanvasTo:_contents->GetRenderWidgetHostView()];
   }
@@ -4139,8 +4726,8 @@ static NSString* CraSiteAccessName(extensions::PermissionsManager::UserSiteAcces
   _session->Send(UTF8(method), UTF8(params), completion);
 }
 
-// As the CEF bridge: an MCP drag's payload (Input.dragIntercepted) is kept for the drag; the client's own
-// events go to devToolsEventHandler while one is set.
+// An MCP drag's payload (Input.dragIntercepted) is kept for the drag; the client's own events go to
+// devToolsEventHandler while one is set.
 - (void)protocolEvent:(NSString*)method params:(NSString*)params {
   if (![method isEqualToString:@"Input.dragIntercepted"]) {
     if (self.devToolsEventHandler && params.length <= 262144) {
@@ -4163,7 +4750,7 @@ static NSString* CraSiteAccessName(extensions::PermissionsManager::UserSiteAcces
   self.interceptedDragData = [[NSString alloc] initWithData:encoded encoding:NSUTF8StringEncoding];
 }
 
-// Runtime.evaluate in the main frame's isolated world `world`, as the CEF bridge does it.
+// Runtime.evaluate in the main frame's isolated world `world`.
 - (void)evaluateInIsolatedWorld:(NSString*)world
                          params:(NSString*)params
                      completion:(void (^)(NSString* _Nullable, NSString* _Nullable))completion {
@@ -4339,11 +4926,31 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
   int step_ = 0;
 };
 
+// crash-quit-file-guard: a task runner that keeps what's posted to it and never runs it, as the thread pool's
+// sequences do once shutdown has begun. Drop() deletes the tasks unrun, as Sequence::Clear() does at quit.
+class HeldTaskRunner : public base::TaskRunner {
+ public:
+  bool PostDelayedTask(const base::Location& from_here, base::OnceClosure task, base::TimeDelta delay) override {
+    tasks_.push_back(std::move(task));
+    return true;
+  }
+  size_t Drop() {
+    size_t count = tasks_.size();
+    std::vector<base::OnceClosure> tasks;
+    tasks.swap(tasks_);
+    return count;  // `tasks` goes here, unrun.
+  }
+
+ private:
+  ~HeldTaskRunner() override = default;
+  std::vector<base::OnceClosure> tasks_;
+};
+
 }  // namespace
 
-#pragma mark - CraCEFRuntime
+#pragma mark - CraEngineRuntime
 
-@implementation CraCEFRuntime
+@implementation CraEngineRuntime
 
 + (BOOL)initializeWithCachePath:(NSString*)cachePath
                userAgentProduct:(NSString*)product
@@ -4397,7 +5004,7 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
     }
     args.push_back(a);
   }
-  // The CEF bridge's switches (OnBeforeCommandLineProcessing), which say why each is there.
+  // Cra's own switches.
   args.push_back("--user-data-dir=" + UTF8(g_cache_path));
   args.push_back("--no-first-run");
   args.push_back("--no-default-browser-check");
@@ -4410,6 +5017,8 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
   // copies this switch to every renderer.
   args.push_back("--disable-blink-features=AutomationControlled");
   std::string disabled =
+      // Like Arc, copy images without showing Chrome's confirmation toast (#2058).
+      "ImageCopiedToast,"
       "WebUIOmniboxPopup,WebUIOmniboxAimPopup,AutofillAiWalletPrivatePasses,"
       "ScalableFrameEviction,OptimizationHints,PreloadingHeuristicsMLModel,HistoryEmbeddings,Glic,LensOverlay,"
       // Chrome 158 makes the "v10" key (the Keychain item's) unavailable outside Chrome's own data folder and
@@ -4519,10 +5128,6 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
 
 + (NSString*)chromiumVersion {
   return NS(std::string(version_info::GetVersionNumber()));
-}
-
-+ (NSString*)cefVersion {
-  return @"";
 }
 
 + (void)setExtensionPaths:(NSArray<NSString*>*)paths profiles:(NSString*)profiles {
@@ -4658,8 +5263,8 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
 // The last incognito window closed: the off-the-record profile's Browser closes, so Chrome destroys the profile
 // and the next incognito page starts a fresh one.
 + (void)endIncognitoSession {
-  for (auto& [profile, host] : Hosts()) {
-    if (profile->IsOffTheRecord() && host->browser()) {
+  for (PageHost* host : AllHosts()) {
+    if (host->browser() && host->browser()->GetProfile()->IsOffTheRecord()) {
       host->browser()->GetWindow()->Close();
     }
   }
@@ -4673,6 +5278,9 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
 }
 + (void)setStrayPageHandler:(void (^)(NSString*, NSString* _Nullable))handler {
   g_stray_page_handler = [handler copy];
+}
++ (void)setExtensionTabGroupHandler:(void (^)(NSString*, NSString*, NSInteger, NSArray<CraBrowser*>*))handler {
+  g_tab_group_handler = [handler copy];
 }
 + (void)setPageWindowStartHandler:(NSRect (^)(NSSize))handler {
   g_page_window_start = [handler copy];
@@ -4702,10 +5310,26 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
     @"IDC_CONTENT_CONTEXT_OPENLINKNEWWINDOW" : @(IDC_CONTENT_CONTEXT_OPENLINKNEWWINDOW),
     @"IDC_CONTENT_CONTEXT_OPENLINKOFFTHERECORD" : @(IDC_CONTENT_CONTEXT_OPENLINKOFFTHERECORD),
     @"IDC_CONTENT_CONTEXT_COPYLINKLOCATION" : @(IDC_CONTENT_CONTEXT_COPYLINKLOCATION),
+    @"IDC_CONTENT_CONTEXT_COPYIMAGE" : @(IDC_CONTENT_CONTEXT_COPYIMAGE),
+    @"IDC_CONTENT_CONTEXT_TRANSLATE" : @(IDC_CONTENT_CONTEXT_TRANSLATE),
+    @"IDC_RELOAD" : @(IDC_RELOAD),
+    @"IDC_BACK" : @(IDC_BACK),
+    @"IDC_FORWARD" : @(IDC_FORWARD),
   };
   NSNumber* command = commands[name];
   g_next_page_menu_command = command ? command.intValue : -1;
   return command != nil;
+}
+// Test hook: the toast Chrome shows over a page host window ("Image copied", #2058), "none" or "showing <ToastId>".
++ (NSString*)chromeToastState {
+  for (BrowserWindowInterface* browser : GetAllBrowserWindowInterfaces()) {
+    ToastController* toasts = ToastController::From(browser);
+    if (toasts && toasts->IsShowingToast()) {
+      std::optional<ToastId> toast = toasts->GetCurrentToastId();
+      return [NSString stringWithFormat:@"showing %d", toast ? static_cast<int>(*toast) : -1];
+    }
+  }
+  return @"none";
 }
 + (void)setDownloadDestinationHandler:(void (^)(NSString* _Nullable, NSString*, void (^)(NSString* _Nullable)))handler {
   g_download_destination_handler = [handler copy];
@@ -4724,7 +5348,7 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
 }
 // The hidden window of a profile's Browser (it hosts Chrome's bubbles for Cra's pages).
 + (BOOL)isPageWindow:(NSWindow*)window {
-  for (auto& [profile, host] : Hosts()) {
+  for (PageHost* host : AllHosts()) {
     if (host->window() == window) {
       return YES;
     }
@@ -4779,6 +5403,22 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
     views::View* view = PageHostBrowserView(browser);
     [hosts addObject:[NSString stringWithFormat:@"element=%d shown=%d", element ? 1 : 0,
                                                 (view && view->GetVisible()) ? 1 : 0]];
+  }
+  return hosts.count ? [hosts componentsJoinedByString:@"; "] : @"no host";
+}
+// "cra=<0|1> active=<0|1>" per profile's hidden Browser: whether the Cra window it rides along with is key or main in
+// the active app, and whether Chrome paints the hidden window (and so the bubbles on it) as active, for
+// cra://debug?hostPaintsActive= (GitHub #1595).
++ (NSString*)pageHostPaintsActiveReadout {
+  NSMutableArray<NSString*>* hosts = [NSMutableArray array];
+  for (auto& [profile, host] : Hosts()) {
+    NSWindow* window = host->window();
+    views::Widget* widget = window ? views::Widget::GetWidgetForNativeWindow(gfx::NativeWindow(window)) : nullptr;
+    if (!widget) {
+      continue;
+    }
+    [hosts addObject:[NSString stringWithFormat:@"cra=%d active=%d", HostShouldPaintAsActive(window) ? 1 : 0,
+                                                widget->ShouldPaintAsActive() ? 1 : 0]];
   }
   return hosts.count ? [hosts componentsJoinedByString:@"; "] : @"no host";
 }
@@ -4887,6 +5527,44 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
                          : g_browser_process->profile_manager()->GetProfileByPath(ProfileDir(profilePath));
   cra::SearchHistory(profile, text, maxCount, completion);
 }
++ (void)importHistoryFrom:(NSString*)database
+                    query:(NSString*)query
+              profilePath:(NSString*)profilePath
+               completion:(void (^)(NSInteger))completion {
+  void (^done)(NSInteger) = [completion copy];
+  // -2: not now (the engine isn't up, or Cra is quitting), so the app keeps the file for its next launch.
+  if (!g_ready || g_quitting) {
+    done(-2);
+    return;
+  }
+  base::FilePath dir = ProfileDir(profilePath);
+  ProfileManager* profiles = g_browser_process->profile_manager();
+  if (Profile* profile = profiles->GetProfileByPath(dir)) {
+    cra::ImportHistory(profile, database, query, done);
+    return;
+  }
+  LoadingProfiles().insert(dir);
+  profiles->CreateProfileAsync(dir, base::BindOnce(^(Profile* loaded) {
+                                 LoadingProfiles().erase(dir);
+                                 if (!loaded || g_quitting) {
+                                   done(g_quitting ? -2 : -1);
+                                   return;
+                                 }
+                                 cra::ImportHistory(loaded, database, query, done);
+                               }));
+}
++ (void)setSidebarBookmarks:(NSArray<NSDictionary<NSString*, id>*>*)folders profilePath:(NSString*)profilePath {
+  if (!g_ready || g_quitting) {
+    return;
+  }
+  cra::SetSidebarBookmarks(ProfileDir(profilePath), folders ?: @[]);
+}
++ (NSString*)sidebarBookmarksOutlineForProfile:(NSString*)profilePath {
+  if (!g_ready || g_quitting) {
+    return nil;
+  }
+  return cra::SidebarBookmarksOutline(ProfileDir(profilePath));
+}
 + (BOOL)deleteHistoryURL:(NSString*)url profilePath:(NSString*)profilePath {
   Profile* profile = (!g_ready || g_quitting)
                          ? nullptr
@@ -4938,6 +5616,54 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
 + (void)setWebsiteAppearanceChangeHandler:(void (^)(NSInteger))handler {
   cra::SetWebsiteAppearanceHandler(handler);
 }
++ (void)setAdaptiveDarkMode:(BOOL)dark
+                 everywhere:(BOOL)everywhere
+                      sites:(NSDictionary<NSString*, NSNumber*>*)sites
+        lightSubdomainHosts:(NSArray<NSString*>*)lightSubdomainHosts {
+  cra::adaptive_dark::Policy policy;
+  policy.dark = dark;
+  policy.everywhere = everywhere;
+  for (NSString* key in sites) {
+    if (![key isKindOfClass:[NSString class]]) {
+      continue;
+    }
+    NSNumber* value = sites[key];
+    if (![value isKindOfClass:[NSNumber class]]) {
+      continue;
+    }
+    std::string host = base::SysNSStringToUTF8([key lowercaseString]);
+    if (cra::adaptive_dark::TakesSite(policy, host)) {
+      policy.sites.emplace(std::move(host), [value boolValue]);
+    }
+  }
+  for (NSString* domain in lightSubdomainHosts) {
+    if (![domain isKindOfClass:[NSString class]]) {
+      continue;
+    }
+    std::string host = base::SysNSStringToUTF8([domain lowercaseString]);
+    if (cra::adaptive_dark::TakesLightSubdomainHost(policy, host)) {
+      policy.light_subdomain_hosts.push_back(std::move(host));
+    }
+  }
+  CurrentAdaptiveDarkPolicy() = std::move(policy);
+  cra::g_adaptive_dark_web_content = &AdaptsWebContents;
+  if (g_quitting) {
+    return;
+  }
+  std::vector<content::WebContents*> open;
+  open.reserve(PagesByContents().size());
+  for (const auto& [contents, page] : PagesByContents()) {
+    if (contents && page) {
+      open.push_back(contents);
+    }
+  }
+  for (content::WebContents* contents : open) {
+    const bool adapts = ForcesDarkWebContents(contents);
+    if (contents->GetOrCreateWebPreferences().force_dark_mode_enabled != adapts) {
+      contents->OnWebPreferencesChanged();
+    }
+  }
+}
 + (NSString*)secureDNSMode {
   return g_quitting ? nil : cra::SecureDNSPreference("dns_over_https.mode");
 }
@@ -4969,6 +5695,23 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
 #else
   return @"not PartitionAlloc";
 #endif
+}
+// crash-quit-file-guard: a file stream let go with its file open posts a task that closes the file and deletes the
+// stream's context; at quit the thread pool deletes that task unrun. On a Mac the context guards its descriptor, so
+// base::File then closed a guarded descriptor and macOS killed Cra (EXC_GUARD). Says what became of the descriptor.
++ (NSString*)debugFileStreamCloseDropped {
+  char path[] = "/tmp/cra-file-stream-XXXXXX";
+  int fd = mkstemp(path);
+  if (fd < 0) {
+    return @"no temporary file";
+  }
+  unlink(path);
+  auto runner = base::MakeRefCounted<HeldTaskRunner>();
+  auto stream = std::make_unique<net::FileStream>(base::File(fd), runner);
+  stream.reset();
+  size_t dropped = runner->Drop();
+  bool closed = fcntl(fd, F_GETFD) == -1 && errno == EBADF;
+  return [NSString stringWithFormat:@"dropped %zu, %@", dropped, closed ? @"closed" : @"left open"];
 }
 + (NSInteger)pageHostTabAnimations {
   return cra::PageHostTabAnimations();
@@ -5111,8 +5854,41 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
   registry->RemoveHandler(handler);
   return YES;
 }
++ (NSArray<NSDictionary<NSString*, id>*>*)installedAppsForProfile:(NSString*)profilePath {
+  Profile* profile = (!g_ready || g_quitting)
+                         ? nullptr
+                         : g_browser_process->profile_manager()->GetProfileByPath(ProfileDir(profilePath));
+  return cra::InstalledWebApps(profile);
+}
++ (void)uninstallApp:(NSString*)appID profilePath:(NSString*)profilePath completion:(void (^)(BOOL))completion {
+  Profile* profile = (!g_ready || g_quitting)
+                         ? nullptr
+                         : g_browser_process->profile_manager()->GetProfileByPath(ProfileDir(profilePath));
+  cra::UninstallWebApp(profile, appID, completion);
+}
++ (void)setInstalledAppLinkHandler:(BOOL (^)(NSString*, NSString*, NSString*))handler {
+  cra::SetWebAppLinkHandler(handler);
+}
++ (BOOL)launchApp:(NSString*)appID profilePath:(NSString*)profilePath {
+  Profile* profile = (!g_ready || g_quitting)
+                         ? nullptr
+                         : g_browser_process->profile_manager()->GetProfileByPath(ProfileDir(profilePath));
+  return cra::LaunchWebApp(profile, appID);
+}
 + (void)setProfileLoadedHandler:(void (^)(NSString*))handler {
   cra::SetProfileLoadedHandler(handler);
+}
++ (void)loadSystemProfile:(void (^)(NSString*))completion {
+  void (^done)(NSString*) = [completion copy];
+  if (!g_ready || g_quitting) {
+    done(@"not ready");
+    return;
+  }
+  // As ProfilePickerView loads it: a profile with no windows, downloads or history of its own.
+  g_browser_process->profile_manager()->CreateProfileAsync(
+      ProfileManager::GetSystemProfilePath(), base::BindOnce(^(Profile* loaded) {
+        done(!loaded ? @"none" : loaded->IsSystemProfile() ? @"system" : @"not system");
+      }));
 }
 + (void)setExtensionSettingsChangeHandler:(void (^)(void))handler {
   cra::SetExtensionSettingsHandler(handler);
@@ -5219,12 +5995,23 @@ void DropFirstResponderAfterResigningException() {
 
 // Cra's app makes NSApp (this class) before ChromeMain, and +[BrowserCrApplication initialize] reads the
 // process's command line (cocoa_l10n_util::ApplyForcedRTL): an empty one until CraEngineMain hands Chrome
-// the real one. Only in the browser process; a helper's ChromeMain reads its own (--type=...).
+// the real one. Only in the browser process; a helper's ChromeMain reads its own (--type=...). Chrome's other
+// programs that load the framework read their own too: an installed site's app (app_mode_loader in "Cra Apps",
+// whose ChromeAppModeStart gets --launched-by-chrome-process-id from Cra) and the helper that writes it there
+// (web_app_shortcut_copier, whose --mojo-platform-channel-handle is Cra's line to it). Neither is inside Cra.app,
+// and with an empty command line ahead of theirs the copier wrote nothing (Discussion #470).
 + (void)load {
   for (NSString* arg in NSProcessInfo.processInfo.arguments) {
     if ([arg hasPrefix:@"--type="]) {
       return;
     }
+  }
+  // +[NSBundle bundleForClass:] here would run +[BrowserCrApplication initialize] before this, which reads the
+  // command line not made yet: a crash at start. The browser is the app that carries the framework.
+  NSString* frameworks = NSBundle.mainBundle.privateFrameworksPath;
+  if (!frameworks || ![NSFileManager.defaultManager
+                         fileExistsAtPath:[frameworks stringByAppendingPathComponent:@"Cra Framework.framework"]]) {
+    return;
   }
   if (!base::CommandLine::InitializedForCurrentProcess()) {
     base::CommandLine::Init(0, nullptr);
@@ -5305,7 +6092,7 @@ void DropFirstResponderAfterResigningException() {
       [delegate applicationShouldTerminate:self] == NSTerminateCancel) {
     return;
   }
-  [CraCEFRuntime closeAllBrowsersAndQuit];
+  [CraEngineRuntime closeAllBrowsersAndQuit];
 }
 
 // A page's "Leave site?" stopped the quit: Cra keeps working as before ⌘Q (#1090). The spares the quit dropped

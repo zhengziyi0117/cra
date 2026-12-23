@@ -54,18 +54,31 @@ public enum MCPAgents {
         clientName.lowercased() + "|" + signer
     }
 
+    /// The names on Settings ▸ AI ▸ Agents' status card: the allowed agents, newest answer first, each name once (one agent
+    /// run from Terminal, VS Code and node is three identities but one "Claude Code"), at most `limit`, and how many
+    /// more there are. The list under "What agents may do" still shows every identity.
+    public static func cardNames(_ agents: [MCPAgent], limit: Int = 4) -> (names: [String], more: Int) {
+        var seen = Set<String>(), names: [String] = []
+        for agent in agents.filter(\.allowed).sorted(by: { $0.decided > $1.decided }) {
+            if seen.insert(agent.name.lowercased()).inserted { names.append(agent.name) }
+        }
+        return (Array(names.prefix(limit)), max(0, names.count - limit))
+    }
+
     /// The user's earlier answer for this identity: true allowed, false refused, nil not asked yet.
     public static func decision(for id: String, in agents: [MCPAgent]) -> Bool? {
         agents.first { $0.id == id }?.allowed
     }
 
-    /// How `MCPServer` handles a connection: remembered answers always win, including an explicit
-    /// refusal; unknown agents are allowed without a prompt only when `approvesAgents` is on.
+    /// How `MCPServer` handles a connection: unidentified (`unknown`) callers are always refused,
+    /// even when `approvesAgents` is on or an older file stored an entry; otherwise remembered
+    /// answers win, and new agents are allowed without a prompt only when `approvesAgents` is on.
     public static func access(for id: String, in agents: [MCPAgent], approvesAgents: Bool = false) -> MCPAgentAccess {
+        if signer(for: id) == .unknown { return .deny }
         switch decision(for: id, in: agents) {
-        case true?: .allow
-        case false?: .deny
-        case nil: approvesAgents ? .allow : .ask
+        case true?: return .allow
+        case false?: return .deny
+        case nil: return approvesAgents ? .allow : .ask
         }
     }
 
@@ -135,7 +148,7 @@ public enum MCPAgents {
         } else {
             launcher = ""
         }
-        return "While it runs, it can open tabs, read your pages and act in them, signed in as you.\(from)\(launcher) You can take this back in Settings ▸ Agents."
+        return "While it runs, it can open tabs, read your pages and act in them, signed in as you.\(from)\(launcher) You can take this back in Settings ▸ AI ▸ Agents."
     }
 
     /// Refreshes display metadata on an existing entry without altering its identity or order.
@@ -164,49 +177,96 @@ public enum MCPAgents {
 /// `mcp.json` in the data folder: the user's MCP answers, kept with the profile (not in
 /// UserDefaults, which a test copy run with CRA_DATA_DIR would share with the installed Cra).
 public struct MCPSettings: Codable, Equatable, Sendable {
-    /// page_evaluate on (Settings ▸ Agents ▸ Let agents run JavaScript in pages).
+    /// page_evaluate on (Settings ▸ AI ▸ Agents ▸ Let agents run JavaScript in pages).
     public var allowsScripts = false
-    /// history_search on (Settings ▸ Agents ▸ Let agents read your history).
+    /// history_search on (Settings ▸ AI ▸ Agents ▸ Let agents read your history).
     public var allowsHistory = false
-    /// Approve local agents without a confirmation prompt (Settings ▸ Agents ▸ Approve local agents without asking).
+    /// Approve local agents without a confirmation prompt (Settings ▸ AI ▸ Agents ▸ Approve local agents without asking).
     public var approvesAgents = false
     public var agents: [MCPAgent] = []
-    /// How long the agent stays on screen after its last step (Settings ▸ Agents).
+    /// How long the agent stays on screen after its last step (Settings ▸ AI ▸ Agents).
     public var linger: MCPAgentPresence.Linger = .standard
-    /// The page an agent controls glows softly from its edges (Settings ▸ Agents, MCPAgentPresence.PageGlow).
+    /// The page an agent controls glows softly from its edges (Settings ▸ AI ▸ Agents, MCPAgentPresence.PageGlow).
     /// Arc never had an agent, so it is off until the user turns it on.
     public var pageGlow = false
+    /// The pill only over the pages an agent works in, one per page, and nothing over any other (Settings ▸ AI ▸ Agents,
+    /// Discussion #1123). Off, as before: one pill per window, its face over the other tabs (#579).
+    public var pillPerPage = false
+    /// A card at the bottom of the sidebar for each tab an agent works in that isn't on screen, in the player's stack
+    /// (Settings ▸ AI ▸ Agents, Discussion #1123).
+    public var agentCard = false
+    /// What marks the sidebar's tabs and spaces an agent works in (Settings ▸ AI ▸ Agents, Discussion #1123): the face alone
+    /// as before, or a ring, a tinted row, or a face on the space as well.
+    public var sidebarMark: MCPAgentPresence.SidebarMark = .none
+    /// Pages agents open come to the front, as tabs in the sidebar, rather than out of sight (Settings ▸ AI ▸ Agents,
+    /// #1557, MCPOpenInView). Off, as before.
+    public var showsWork = false
+    /// Settings ▸ AI ▸ Agents ▸ Profiles agents can access (Discussion #1183): All profiles unless the user limits them.
+    public var profileAccess = MCPProfileAccess()
 
     public init(allowsScripts: Bool = false, allowsHistory: Bool = false, approvesAgents: Bool = false,
-                agents: [MCPAgent] = [], linger: MCPAgentPresence.Linger = .standard, pageGlow: Bool = false) {
+                agents: [MCPAgent] = [], linger: MCPAgentPresence.Linger = .standard, pageGlow: Bool = false,
+                pillPerPage: Bool = false, agentCard: Bool = false, sidebarMark: MCPAgentPresence.SidebarMark = .none) {
         self.allowsScripts = allowsScripts
         self.allowsHistory = allowsHistory
         self.approvesAgents = approvesAgents
         self.agents = agents
         self.linger = linger
         self.pageGlow = pageGlow
+        self.pillPerPage = pillPerPage
+        self.agentCard = agentCard
+        self.sidebarMark = sidebarMark
     }
 
-    private enum CodingKeys: String, CodingKey { case allowsScripts, allowsHistory, approvesAgents, agents, lingerSeconds, pageGlow }
+    enum CodingKeys: String, CodingKey {
+        case allowsScripts, allowsHistory, approvesAgents, agents, lingerSeconds, pageGlow, pillPerPage, agentCard, sidebarMark, showsWork
+        case profiles, rememberedProfiles
+    }
 
     /// The tools the user's answers leave off.
     public var disabledTools: Set<String> {
         var off: Set<String> = []
-        if !allowsScripts { off.insert("page_evaluate") }
+        if !allowsScripts {
+            off.insert("page_evaluate")
+            off.insert("page_mock")
+            off.insert("browser_headers")
+        }
         if !allowsHistory { off.insert("history_search") }
         return off
     }
 
+    /// The `mcp.json` setting key that enables a gated tool, or nil for non-gated tools.
+    public static func setting(forDisabledTool tool: String) -> String? {
+        switch tool {
+        case "page_evaluate", "page_mock", "browser_headers": return "allowsScripts"
+        case "history_search": return "allowsHistory"
+        default: return nil
+        }
+    }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        allowsScripts = try c.decodeIfPresent(Bool.self, forKey: .allowsScripts) ?? false
-        allowsHistory = try c.decodeIfPresent(Bool.self, forKey: .allowsHistory) ?? false
-        approvesAgents = try c.decodeIfPresent(Bool.self, forKey: .approvesAgents) ?? false
-        agents = try c.decodeIfPresent([MCPAgent].self, forKey: .agents) ?? []
+        // Each value falls back on its own (#1361): one damaged by hand or by another app threw the whole file away,
+        // which reopened limited profiles to agents and forgot every agent. A switch that isn't true or false is off.
+        allowsScripts = (try? c.decodeIfPresent(Bool.self, forKey: .allowsScripts)) ?? false
+        allowsHistory = (try? c.decodeIfPresent(Bool.self, forKey: .allowsHistory)) ?? false
+        let approves = (try? c.decodeIfPresent(Bool.self, forKey: .approvesAgents)) ?? false
+        // A damaged agent entry is dropped, the rest kept. It may have been a refusal, so approving unknown agents
+        // without asking goes off and that agent is asked again; so does a list that isn't one (Cra always writes one).
+        let listed = c.contains(.agents) ? try? c.decode([LenientAgent].self, forKey: .agents) : []
+        agents = listed?.compactMap(\.agent) ?? []
+        approvesAgents = approves && listed != nil && listed?.contains { $0.agent == nil } == false
         // A file from before the setting, or a number that isn't one of the choices: the standard.
         linger = MCPAgentPresence.Linger(saved: try? c.decodeIfPresent(Int.self, forKey: .lingerSeconds))
         // A file from before the switch, or a value that isn't true or false: off, as it was.
         pageGlow = (try? c.decodeIfPresent(Bool.self, forKey: .pageGlow)) ?? false
+        // The same for the marks of Discussion #1123: off, the face alone, as before.
+        pillPerPage = (try? c.decodeIfPresent(Bool.self, forKey: .pillPerPage)) ?? false
+        agentCard = (try? c.decodeIfPresent(Bool.self, forKey: .agentCard)) ?? false
+        sidebarMark = MCPAgentPresence.SidebarMark(saved: try? c.decodeIfPresent(String.self, forKey: .sidebarMark))
+        // A file from before #1557's switch: agents work out of sight, as before.
+        showsWork = (try? c.decodeIfPresent(Bool.self, forKey: .showsWork)) ?? false
+        profileAccess = Self.decodeProfileAccess(c)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -217,9 +277,20 @@ public struct MCPSettings: Codable, Equatable, Sendable {
         try c.encode(agents, forKey: .agents)
         try c.encode(linger.rawValue, forKey: .lingerSeconds)
         try c.encode(pageGlow, forKey: .pageGlow)
+        try c.encode(pillPerPage, forKey: .pillPerPage)
+        try c.encode(agentCard, forKey: .agentCard)
+        try c.encode(sidebarMark.rawValue, forKey: .sidebarMark)
+        try c.encode(showsWork, forKey: .showsWork)
+        try encodeProfileAccess(&c)
     }
 
     /// Missing or unreadable: nothing allowed, so every agent is asked again.
+    /// One entry of mcp.json's `agents`, nil when it can't be read.
+    private struct LenientAgent: Decodable {
+        let agent: MCPAgent?
+        init(from decoder: Decoder) throws { agent = try? MCPAgent(from: decoder) }
+    }
+
     public static func decode(_ data: Data?) -> MCPSettings {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601

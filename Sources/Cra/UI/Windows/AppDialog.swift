@@ -5,48 +5,60 @@ import SwiftUI
 @MainActor
 @Observable
 final class AppDialog {
-    enum Icon: Equatable {
-        case mark, application, envelope, none
-        /// Arc's install sheet (#998): Cra's icon, an arrow to it, and the extension's icon (nil draws a placeholder).
-        case extensionInstall(NSImage?)
-    }
-
-    /// Lines in a box under the title, in Dia's style: the install sheet's "It can:" (#998).
-    struct ListBox {
-        let heading: String
-        let lines: [ExtensionInstallAsk.Permission]
-    }
-
     let title: String
+
     let message: String
+
     let actions: DialogActions
+
     let icon: Icon
+
     let list: ListBox?
+
     /// Space between the title and the message or the box; nil for the confirmation sheets' own.
     let messageSpacing: CGFloat?
+
     let width: CGFloat
+
     let buttonSpacing: CGFloat
+
     let buttonOutset: CGFloat
+
     /// Arc's older dialog sheet (showDialogSheetDeprecated, the share warning): 48.5 pt margins
     /// instead of 38.5, tighter rows, and Arc's own dark checkbox instead of the system one.
     let older: Bool
-    var inset: CGFloat { older ? 48.5 : 38.5 }
+
     /// Space above the content, and above the text field. Arc's Rename Space… dialog sits its title and field lower
     /// than its other sheets (SpaceRenameDialog).
     let top: CGFloat
+
     let inputSpacing: CGFloat
+
     var input: String?
+
     let placeholder: String
+
     let requiresInput: Bool
+
     let suppressionTitle: String?
+
     var isSuppressed = false
+
     /// The default button is off, and Return does nothing, while this is set: the install sheet's first half second (#998).
     var holdsDefault = false
+
+    /// A key besides Return that presses the first button, auto-repeats aside: ⌘Q again on "Quit Cra?", as in Arc.
+    var firstButtonKey: ((NSEvent) -> Bool)?
+
     /// Arc's sheet in the app's appearance, read when its window is made: dark in Dark mode, light in Light (#990).
     private(set) var palette = DialogPalette.dark
+
     private var presentedWindow: DialogPanel?
+
     private var completion: ((NSApplication.ModalResponse) -> Void)?
+
     private var runningModal = false
+
     private var result = NSApplication.ModalResponse.abort
 
     init(title: String, message: String = "", actions: [DialogAction] = [DialogAction("OK")],
@@ -75,11 +87,36 @@ final class AppDialog {
         let error = error as NSError
         self.init(title: error.localizedDescription, message: error.localizedRecoverySuggestion ?? error.localizedFailureReason ?? "")
     }
+}
+
+extension AppDialog {
+    enum Icon: Equatable {
+        case mark, application, envelope, none
+        /// Arc's install sheet (#998): Cra's icon, an arrow to it, and the extension's icon (nil draws a placeholder).
+        case extensionInstall(NSImage?)
+        /// Arc's save-password sheet (#1513): a white key on a 62 pt tile.
+        case passwordKey
+    }
+
+    /// Lines in a box under the title, in Dia's style: the install sheet's "It can:" (#998).
+    struct ListBox {
+        let heading: String
+        let lines: [ExtensionInstallAsk.Permission]
+    }
+
+    var inset: CGFloat { older ? 48.5 : 38.5 }
 
     static func easelDeletion() -> AppDialog {
         AppDialog(title: "Are you sure you want to delete this Easel?",
                   message: "Doing so will delete the Easel permanently.",
                   actions: [DialogAction("Delete", role: .destructive), .cancel])
+    }
+
+    /// Arc's question before a capture on an easel shows the live website (easel.liveWebCardEduDialogSeen), word for word.
+    static func easelLive() -> AppDialog {
+        AppDialog(title: "Replace this screenshot with the live website?",
+                  message: "See an up-to-date, interactive view of whatever you've captured. This does not work on all sites. You can always flip back to the screenshot from this menu.",
+                  actions: [DialogAction("Show Live Website"), .cancel])
     }
 
     /// Arc's privacy warning before a share link is made (Share Folder…, Share N Items…; #356,
@@ -118,7 +155,7 @@ final class AppDialog {
 
     @discardableResult
     func runModal(over parent: NSWindow?) -> NSApplication.ModalResponse {
-        if let parent, parent.attachedSheet != nil { return .abort }
+        if let parent, DialogPanel.host(for: parent).attachedSheet != nil { return .abort }
         let window = prepareWindow(over: parent)
         runningModal = true
         Self.presented = self
@@ -137,6 +174,7 @@ final class AppDialog {
         func hex(_ c: RGB) -> String { String(format: "#%02X%02X%02X", Int((c.r * 255).rounded()), Int((c.g * 255).rounded()), Int((c.b * 255).rounded())) }
         return "\(title) card=\(hex(palette.card)) title=\(hex(palette.title)) cancel=\(hex(palette.secondaryFill)) dark=\(palette.isDark ? 1 : 0)"
     }
+
     var isShowing: Bool { presentedWindow != nil }
 
     /// For scenarios: the title, the field's text, and whether the field has the keys with all of its text selected.
@@ -147,7 +185,7 @@ final class AppDialog {
     }
 
     func present(over parent: NSWindow, completion: @escaping (NSApplication.ModalResponse) -> Void) {
-        guard parent.attachedSheet == nil else {
+        guard DialogPanel.host(for: parent).attachedSheet == nil else {
             completion(.abort)
             return
         }
@@ -175,17 +213,23 @@ final class AppDialog {
             if runningModal { NSApp.stopModal(withCode: result) }
             done?(result)
         }
+        // The panel sees a key before its field and the field's input method do.
         window.handleKey = { [weak self] event in
-            guard let self, event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else { return false }
-            if event.keyCode == 53 {
-                if let index = actions.cancelIndex { select(index) }
+            guard let self else { return false }
+            if !event.isARepeat, firstButtonKey?(event) == true {
+                select(0)
                 return true
             }
-            if event.keyCode == 36 || event.keyCode == 76 {
-                if let index = actions.defaultIndex { select(index) }
+            let hasMarkedText = (event.window?.firstResponder as? NSTextInputClient)?.hasMarkedText() == true
+            switch actions.keyOutcome(keyCode: event.keyCode, modifiers: event.modifierFlags.rawValue, hasMarkedText: hasMarkedText) {
+            case .press(let index):
+                select(index)
                 return true
+            case .swallow:
+                return true
+            case nil:
+                return false
             }
-            return false
         }
         presentedWindow = window
         return window
@@ -252,6 +296,9 @@ private struct AppDialogView: View {
             } else if case .extensionInstall(let image) = dialog.icon {
                 ExtensionInstallIcons(extensionIcon: image)
                     .accessibilityHidden(true)
+            } else if dialog.icon == .passwordKey {
+                PasswordKeyTile()
+                    .accessibilityHidden(true)
             } else if dialog.icon != .none {
                 ZStack {
                     if dialog.icon == .application {
@@ -307,6 +354,7 @@ private struct AppDialogView: View {
         case .envelope: return 23.5
         // Arc 1.176.0's install sheet (2x capture, 30 Nov 2026): the title's caps 120 pt down, 20 pt under the icons' art.
         case .extensionInstall: return 16.5
+        case .passwordKey: return 17.5
         case .application: return 18
         case .mark: return 17.5
         }
@@ -326,6 +374,22 @@ private struct AppDialogView: View {
         case .destructive: return .destructive
         case .secondary, .cancel: return .secondary
         }
+    }
+}
+
+/// The tile on Arc's save-password sheet (#1513), to the reporter's 2x capture of Arc (issue 1513, 11 Dec 2026): 62 pt
+/// square in #2A2E47 on the card's #111525, a white upright key 33 pt tall in its middle (key.fill draws 38.2 pt high for that).
+struct PasswordKeyTile: View {
+    var body: some View {
+        RoundedRectangle(cornerRadius: 13, style: .continuous)
+            .fill(Color(.sRGB, red: 42 / 255, green: 46 / 255, blue: 71 / 255))
+            .frame(width: 62, height: 62)
+            .overlay(key.resizable().renderingMode(.template).scaledToFit().frame(height: 38.2).foregroundStyle(.white))
+    }
+
+    /// Through NSImage: SwiftUI's Image(systemName:) draws nothing in a view cached to a bitmap (the dialog snapshots).
+    private var key: Image {
+        Image(nsImage: NSImage(systemSymbolName: "key.fill", accessibilityDescription: nil) ?? NSImage())
     }
 }
 

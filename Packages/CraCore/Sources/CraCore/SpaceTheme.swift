@@ -11,7 +11,14 @@ public enum SpaceThemeWheel: String, Codable, Sendable, CaseIterable {
 
 public struct SpaceTheme: Codable, Equatable {
     /// One or two hex colors blended into a gradient (Arc: blendedGradient.baseColors).
-    public var colors: [String]
+    public var colors: [String] {
+        didSet {
+            if colors != oldValue {
+                extendedColors = nil
+                lightTranslucency = nil
+            }
+        }
+    }
     /// 0...1, how saturated the gradient is rendered (Arc: intensityFactor).
     public var intensity: Double
     /// 0...1 grain overlay (Arc: noiseFactor).
@@ -39,15 +46,39 @@ public struct SpaceTheme: Codable, Equatable {
     /// and a drag place them on (#632); nil for one colour, a preset or an import, and for a theme
     /// saved before 0.1.53 (SpaceColorPresets.wheel(of:) then picks it).
     public var wheel: SpaceThemeWheel? = nil
+    /// The grain's texture as saved (Arc's `overlay`): nil is grain, so a theme from before #1293, or with grain, saves
+    /// as it did. Read and set it as `texture`.
+    public private(set) var overlay: ThemeOverlay? = nil
+    /// Optional raw extended-sRGB [r, g, b] channels for wide-gamut Display P3 colors imported from Arc when any
+    /// component falls outside [0, 1]; nil for standard sRGB themes.
+    public var extendedColors: [[Double]]? = nil
+    /// Arc's `translucencyStyle == "light"` on a vibrant dark theme: uses Arc's lighter backdrop (`solidActive` /
+    /// `solidInactive`) instead of the darker macOS Dark one-colour or dark-gradient material.
+    public var lightTranslucency: Bool? = nil
+
+    /// The grain's texture (#1293), the same for both halves of an Auto theme, as Arc's dial sets it.
+    public var texture: ThemeOverlay {
+        get { overlay ?? .grain }
+        set { overlay = newValue == .grain ? nil : newValue }
+    }
 
     /// One half of an Auto theme: everything but the appearance, which is the half's own.
     public struct Variant: Codable, Equatable {
-        public var colors: [String]
+        public var colors: [String] {
+            didSet {
+                if colors != oldValue {
+                    extendedColors = nil
+                    lightTranslucency = nil
+                }
+            }
+        }
         public var intensity: Double
         public var noise: Double
         public var vibrant: Bool = false
         public var accent: String? = nil
         public var solid: Bool = false
+        public var extendedColors: [[Double]]? = nil
+        public var lightTranslucency: Bool? = nil
 
         /// A half written without `vibrant` or `solid` (by hand, or by a later Cra that drops them)
         /// reads them as off instead of failing the file.
@@ -59,15 +90,20 @@ public struct SpaceTheme: Codable, Equatable {
             vibrant = try c.decodeIfPresent(Bool.self, forKey: .vibrant) ?? false
             accent = try c.decodeIfPresent(String.self, forKey: .accent)
             solid = try c.decodeIfPresent(Bool.self, forKey: .solid) ?? false
+            extendedColors = try c.decodeIfPresent([[Double]].self, forKey: .extendedColors)
+            lightTranslucency = try c.decodeIfPresent(Bool.self, forKey: .lightTranslucency)
         }
 
-        public init(colors: [String], intensity: Double, noise: Double, vibrant: Bool = false, accent: String? = nil, solid: Bool = false) {
+        public init(colors: [String], intensity: Double, noise: Double, vibrant: Bool = false, accent: String? = nil, solid: Bool = false,
+                    extendedColors: [[Double]]? = nil, lightTranslucency: Bool? = nil) {
             self.colors = colors
             self.intensity = intensity
             self.noise = noise
             self.vibrant = vibrant
             self.accent = accent
             self.solid = solid
+            self.extendedColors = extendedColors
+            self.lightTranslucency = lightTranslucency
         }
     }
 
@@ -106,10 +142,15 @@ public struct SpaceTheme: Codable, Equatable {
         key = try c.decodeIfPresent([String].self, forKey: .key)
         // A wheel this Cra doesn't know falls back to the colours' own, not a failed sidebar.json.
         wheel = (try? c.decodeIfPresent(SpaceThemeWheel.self, forKey: .wheel)) ?? nil
+        // So does a texture it doesn't know: grain, as before #1293.
+        texture = ((try? c.decodeIfPresent(ThemeOverlay.self, forKey: .overlay)) ?? nil) ?? .grain
+        extendedColors = try? c.decodeIfPresent([[Double]].self, forKey: .extendedColors)
+        lightTranslucency = try? c.decodeIfPresent(Bool.self, forKey: .lightTranslucency)
     }
 
     var variant: Variant {
-        Variant(colors: colors, intensity: intensity, noise: noise, vibrant: vibrant, accent: accent, solid: solid)
+        Variant(colors: colors, intensity: intensity, noise: noise, vibrant: vibrant, accent: accent, solid: solid,
+                extendedColors: extendedColors, lightTranslucency: lightTranslucency)
     }
 
     /// Auto follows macOS; Light and Dark keep their look whatever macOS shows.
@@ -125,6 +166,9 @@ public struct SpaceTheme: Codable, Equatable {
                                accent: d.accent, solid: d.solid)
             // The pad's colours belong to both halves: the dark one is the editor's too (drawnOverMaterial).
             t.key = key
+            t.texture = texture
+            t.extendedColors = d.extendedColors
+            t.lightTranslucency = d.lightTranslucency
             return t
         }
         // One set of colours keeps its look on both sides, as an Arc `single` theme does: swapping
@@ -133,6 +177,14 @@ public struct SpaceTheme: Codable, Equatable {
         var t = self
         t.appearance = isDark ? "dark" : "light"
         return t
+    }
+
+    /// The colour a space's own accents are drawn from (the tab switcher's selected card, the developer bar): the
+    /// accent or first colour of the half macOS shows. An Auto space on a dark Mac took its light half's, so a fresh
+    /// install's first space (Sky over Graphite) ringed ⌃Tab's card in Sky's blue while its sidebar was Graphite.
+    public func accentSource(systemDark: Bool) -> String {
+        let shown = resolved(systemDark: systemDark)
+        return shown.accent ?? shown.colors.first ?? "#808080"
     }
 
     /// Whether a one-colour sidebar is drawn over Arc's light material rather than its dark one. Arc's
@@ -148,6 +200,13 @@ public struct SpaceTheme: Codable, Equatable {
     /// one-colour material and the theme editor's card (light card, black controls) alike (#455).
     /// View ▸ Appearance set to Light or Dark (`forcedDark`) is that setting for every space, as in Arc,
     /// where it is one for the whole browser (#700).
+    /// Which of the sun, moon and Auto the theme editor opens on for a space whose appearance is `appearance`: View ▸
+    /// Appearance while it is Light or Dark (`forcedDark`), which the sidebar shows whatever the space says (#700), else
+    /// the space's own (#1144).
+    public static func themeEditorAppearance(_ appearance: String, forcedDark: Bool?) -> String {
+        forcedDark.map { $0 ? "dark" : "light" } ?? appearance
+    }
+
     public static func isLight(_ appearance: String, systemDark: Bool, forcedDark: Bool? = nil) -> Bool {
         if let forcedDark { return !forcedDark }
         switch appearance {
@@ -173,6 +232,12 @@ public struct SpaceTheme: Codable, Equatable {
         SpaceTheme(colors: ["#F4F1EA", "#E6DCC8"], intensity: 0.6, noise: 0.15, appearance: "light"),  // Parchment
     ]
 
+    /// A fresh install's first space (Victor, 5 Dec 2026): Auto, so it follows macOS. Sky (pale blue to near-white)
+    /// while macOS is light, Graphite (cool near-black greys) while it is dark.
+    public static let firstSpace = SpaceTheme(
+        light: SpaceTheme(colors: ["#DCEBFF", "#F2F7FF"], intensity: 0.55, noise: 0.1, appearance: "light"),
+        dark: SpaceTheme(colors: ["#1E1F24", "#2C2E36"], intensity: 0.9, noise: 0.14, appearance: "dark"))
+
     /// Incognito windows: near-black with a cool violet cast, so they never pass for a space.
     public static let incognito = SpaceTheme(colors: ["#141318", "#2B2638"], intensity: 0.9, noise: 0.14, appearance: "dark")
 
@@ -193,13 +258,14 @@ public struct SpaceTheme: Codable, Equatable {
     public var drawnOverMaterial: Bool { solid || (vibrant && key != nil) }
 
     /// An editor gradient whose colours read dark: Arc saves it with `translucencyStyle` dark and draws it
-    /// over a darker material than one colour's (SidebarBackdrop.solidActiveDarkGradient, #643).
-    public var drawnOverDarkGradientMaterial: Bool { !solid && vibrant && key != nil && isDark }
+    /// over a darker material than one colour's (SidebarBackdrop.solidActiveDarkGradient, #643), unless Arc
+    /// saved `translucencyStyle: "light"`.
+    public var drawnOverDarkGradientMaterial: Bool { !solid && vibrant && key != nil && isDark && lightTranslucency != true }
 
     public var isDark: Bool {
         // Light and Dark from the theme editor keep a picked colour as it is, as Arc does, so its own
         // lightness picks the text (#392). Presets, imports and Auto's dark half have no pad colours;
-        // Auto's light half has them lifted, so it still reads light.
+        // Auto's light half has them as they are, as Light does (#677).
         if appearance == "dark" || appearance == "light", let key, !key.isEmpty {
             return (colors.first.flatMap(HexColor.luminance) ?? 1) < 0.45
         }

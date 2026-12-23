@@ -20,7 +20,7 @@ you can send. Code is welcome too, within the few rules below.
 - **No cloud AI.** Arc Max-style cloud features (anything that needs an
   API key or sends pages away) are out of scope. The exception is features powered by the device's
   own on-device Apple Intelligence model, which never send anything off it. On the Mac: Ask on
-  Page, Tidy Tabs, Tidy Tab Titles, Tidy Downloads, 5-Second Previews and Instant Links (whose
+  Page, Tidy Tabs, Tidy Tab Titles, Tidy Downloads, Notify Me, 5-Second Previews and Instant Links (whose
   search queries go to the search engine as a normal search would), shown only when Apple
   Intelligence is turned on. On the iPhone: Browse for Me and Summarize, shown on every iPhone
   that can run Apple Intelligence and asking to turn it on when it's off.
@@ -105,12 +105,21 @@ for either app use the same issue forms, which ask which app it is.
 1. Fork, branch from `main`, keep the change to one thing.
 2. Match the code around you: naming, comments and structure. Doc comments say *why*,
    not what.
-3. Run it, and `scripts/test.sh`. CI builds and signs Cra, runs those tests and launches the
-   app, but none of that sees the screen: say in the PR how you tested it, and add a
+3. Run it, `scripts/test.sh` and `scripts/coverage.py`. CI builds and signs Cra and runs those
+   tests, but none of that sees the screen: say in the PR how you tested it, and add a
    screenshot or a short clip for anything visible. A fix for a bug that a test could
    have caught comes with that test ([docs/development.md](docs/development.md#tests)).
+   `scripts/coverage.py` is CI's gate: of the lines you added or changed in files a test
+   compiles, at least 70 % must run under a test. Run it before you push; on GitHub it
+   fails only after the pull request has waited its turn for a runner.
 4. Don't touch the release pipeline, signing or the engine pin unless that's the point of
    the PR. Releases are cut by the maintainer.
+5. A speed-up says how much: the number before and after, on the same data, and how it was
+   measured. Without one a review can't weigh it against what it changes.
+6. Link the issue as "For #123". An issue stays open until the release that ships its fix,
+   and the maintainer closes it then, so "Fixes #123" gets edited out before merging.
+7. Sign the [CLA](CLA.md) once: the bot asks on your first PR. Post its sentence alone in a
+   comment of its own; a comment with anything else in it doesn't count.
 
 [docs/reviewing.md](docs/reviewing.md) lists what a review checks, so you can check it first.
 
@@ -138,5 +147,8 @@ Please don't open public issues for vulnerabilities. See [SECURITY.md](SECURITY.
 
 ## Licence
 
-By contributing you agree that your contribution is licensed under the
-[MIT licence](LICENSE).
+Cra is published under the [MIT licence](LICENSE). Before your first pull request lands, you
+sign the [Contributor License Agreement](CLA.md): a bot asks on the pull request, and you sign
+by commenting the sentence it gives. It transfers the copyright in your contribution to Cra's
+owner, so all of Cra has one owner, and licenses it back to you so you can keep using your own
+work however you like. You sign once, and it covers everything you've sent, before and after.

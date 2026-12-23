@@ -1,4 +1,5 @@
 import AppKit
+import CraEngine
 import SwiftUI
 
 /// Arc's hover tips for small controls (ArcTooltip, PresentationBehavior.onMouseIdle).
@@ -76,14 +77,29 @@ final class ArcTooltipController {
         // On mouse idle: every move restarts the wait.
         pendingFor = view
         timer?.invalidate()
+        let activeWhenWaitBegan = NSApp.isActive
         timer = Timer.scheduledTimer(withTimeInterval: view.idleDelay, repeats: false) { [weak self, weak view] _ in
             Task { @MainActor in
                 guard let self, let view, self.pendingFor === view, !self.paused else { return }
-                // Its control went from under a resting pointer without an exit: no tip by the pointer (#527).
-                guard Self.ownsTip(view, at: NSEvent.mouseLocation) else { self.cancelPending(); return }
+                // Checked again as the wait ends, as Arc does (#1732): its control went from under a resting pointer
+                // without an exit (#527), another app's window came over it (a capture tool's), or Cra lost the focus.
+                let mouse = NSEvent.mouseLocation
+                guard TooltipGate.mayShow(pointerOnControl: Self.ownsTip(view, at: mouse),
+                                          ownWindowFrontmost: Self.craWindowFrontmost(at: mouse),
+                                          activeWhenWaitBegan: activeWhenWaitBegan, activeNow: NSApp.isActive) else {
+                    self.cancelPending()
+                    return
+                }
                 self.show(for: view)
             }
         }
+    }
+
+    /// Whether the frontmost window under a screen point is one of Cra's, not another app's (#1732). With none found
+    /// there is nothing over Cra's.
+    static func craWindowFrontmost(at mouse: NSPoint) -> Bool {
+        let number = NSWindow.windowNumber(at: mouse, belowWindowWithWindowNumber: 0)
+        return number <= 0 || NSApp.window(withWindowNumber: number) != nil
     }
 
     /// Where the pointer is on `view`: its frame on screen, for an AppKit control only the part of
@@ -105,7 +121,18 @@ final class ArcTooltipController {
 
     /// A pointer at `mouse` is in `view`'s area and on it, not on something over it: its tip may show.
     static func ownsTip(_ view: any ArcTooltipTarget, at mouse: NSPoint) -> Bool {
-        pointerArea(of: view).contains(mouse) && isUncovered(view, at: mouse)
+        if let anchor = view as? ArcTooltipAnchorView, !anchor.allowsPresentation() { return false }
+        return pointerArea(of: view).contains(mouse) && isUncovered(view, at: mouse)
+    }
+
+    /// Withdraw this anchor's pending and displayed tip, without affecting other windows.
+    func withdraw(_ view: any ArcTooltipTarget) {
+        hovered.removeAll { $0.view === view || $0.view == nil }
+        if pendingFor === view { cancelPending() }
+        if shownFor === view {
+            removePanel()
+            lastHiddenAt = .distantPast
+        }
     }
 
     func mouseExited(_ view: any ArcTooltipTarget) {
@@ -186,6 +213,7 @@ final class ArcTooltipController {
     private func show(for view: any ArcTooltipTarget) {
         cancelPending()
         guard let window = view.hostWindow, !view.text.isEmpty else { return }
+        if let anchor = view as? ArcTooltipAnchorView, !anchor.allowsPresentation() { return }
         removePanel()
         guard !Self.blockedBySheet(window) else { return }
         let p = LittleTooltipPanel()
@@ -219,8 +247,18 @@ final class ArcTooltipController {
         }
         if view.followsCursor, view.placement == .corner { label.pointing = above ? .bottomLeading : .topLeading }
         p.setFrame(NSRect(origin: origin, size: size), display: true)
-        window.addChildWindow(p, ordered: .above)
-        p.orderFront(nil)
+        // Through Objective-C, which can catch: a remote view (ViewBridge) in the window's group threw while AppKit
+        // ordered a tip in on a macOS 27.0 beta, past blockedBySheet, and quit Cra (crash-tooltip-attach-exception,
+        // 0.1.59). No tip that time; the next hover tries again.
+        armAttachThrow(p)
+        let thrown = craAttachChildWindow(window, p, ordered: .above)
+        disarmAttachThrow()
+        if let thrown {
+            window.removeChildWindow(p)
+            p.orderOut(nil)
+            CraLog.note("tooltip: AppKit threw showing it: \(thrown)")
+            return
+        }
         panel = p
         shownFor = view
         view.onShow?()
@@ -254,6 +292,28 @@ final class ArcTooltipController {
             p.parent?.removeChildWindow(p)
             p.orderOut(nil)
         })
+    }
+
+    /// `cra://debug?tooltipAttachThrows=<n>`: the next `n` tips throw while AppKit orders them in, as a macOS 27.0
+    /// beta's remote view did (crash-tooltip-attach-exception): from an observer of the notification AppKit posts
+    /// inside `addChildWindow(_:ordered:)` before the window shows, as PictureInPictureChrome's hook does.
+    private var attachThrows = 0
+    private var attachThrowObserver: NSObjectProtocol?
+    func debugAttachThrows(_ count: Int) { attachThrows = max(count, 0) }
+
+    private func armAttachThrow(_ tip: NSWindow) {
+        guard attachThrows > 0 else { return }
+        attachThrows -= 1
+        attachThrowObserver = NotificationCenter.default.addObserver(forName: NSNotification.Name("_NSWindowWillBecomeVisible"),
+                                                                     object: tip, queue: nil) { _ in
+            NSException(name: .internalInconsistencyException, reason: "tooltipAttachThrows: a view threw as its window showed",
+                        userInfo: nil).raise()
+        }
+    }
+
+    private func disarmAttachThrow() {
+        attachThrowObserver.map(NotificationCenter.default.removeObserver)
+        attachThrowObserver = nil
     }
 
     private func removePanel() {
@@ -304,7 +364,12 @@ enum ArcTooltipPlacement {
 
 /// Tracks the pointer over an AppKit control without taking its clicks.
 final class ArcTooltipAnchorView: NSView, ArcTooltipTarget {
+    /// For scenarios (#1172): how many anchors have left their window, each one ending its tip's wait.
+    static var debugDetaches = 0
     var text = ""
+    var allowsPresentation: () -> Bool = { true }
+
+    func withdrawTip() { MainActor.assumeIsolated { ArcTooltipController.shared.withdraw(self) } }
     var keys: [String] = []
     var followsCursor = false
     /// A second, dimmer line (Arc's SidebarCellTooltipView subtitle, e.g. "Double-click to rename").
@@ -338,7 +403,10 @@ final class ArcTooltipAnchorView: NSView, ArcTooltipTarget {
         // activeAlways: the key window is usually a Chromium page window, not the sidebar's.
         var options: NSTrackingArea.Options = [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect]
         // Rebuilt under the pointer (its control moved): no mouseEntered comes, so only this gets the mouseExited.
-        if let w = window, visibleRect.contains(convert(w.mouseLocationOutsideOfEventStream, from: nil)) { options.insert(.assumeInside) }
+        // Its bounds too: a view's visible rect can reach past them (Clear's, #1748).
+        if let w = window, case let p = convert(w.mouseLocationOutsideOfEventStream, from: nil), bounds.contains(p), visibleRect.contains(p) {
+            options.insert(.assumeInside)
+        }
         addTrackingArea(NSTrackingArea(rect: .zero, options: options, owner: self, userInfo: nil))
     }
 
@@ -348,7 +416,10 @@ final class ArcTooltipAnchorView: NSView, ArcTooltipTarget {
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         // Row buttons vanish when the row loses hover; their tip goes with them.
-        if newWindow == nil { MainActor.assumeIsolated { ArcTooltipController.shared.mouseExited(self) } }
+        if newWindow == nil, window != nil {
+            Self.debugDetaches += 1
+            MainActor.assumeIsolated { ArcTooltipController.shared.mouseExited(self) }
+        }
         super.viewWillMove(toWindow: newWindow)
     }
 }
@@ -690,19 +761,35 @@ final class ProfileAvatarView: NSView {
 
     override var isFlipped: Bool { true }
 
+    /// The profile face on its own, for the Create a Space form.
+    static func faceImage(side: CGFloat) -> NSImage {
+        let image = NSImage(size: NSSize(width: side, height: side), flipped: true) { rect in
+            // Without the disc, the features can use more of the icon's frame.
+            drawFace(in: rect.insetBy(dx: -side / 8, dy: -side / 8), ink: .black)
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        let k = bounds.width / 14
         ink.withAlphaComponent(26 / 255).setFill()
         NSBezierPath(ovalIn: bounds).fill()
+        Self.drawFace(in: bounds, ink: ink)
+    }
+
+    private static func drawFace(in rect: NSRect, ink: NSColor) {
+        let k = rect.width / 14
+        func at(_ x: CGFloat, _ y: CGFloat) -> NSPoint { NSPoint(x: rect.minX + x * k, y: rect.minY + y * k) }
         ink.setFill()
         for x in [4.5, 8.0] {
-            NSBezierPath(roundedRect: NSRect(x: x * k, y: 3 * k, width: 1.5 * k, height: 4 * k), xRadius: 0.75 * k, yRadius: 0.75 * k).fill()
+            let eye = NSRect(origin: at(x, 3), size: NSSize(width: 1.5 * k, height: 4 * k))
+            NSBezierPath(roundedRect: eye, xRadius: 0.75 * k, yRadius: 0.75 * k).fill()
         }
         // Fitted to the image's alpha at 1x and 2x (RMS 1.7/255): a quadratic, control point (7, 11.2).
         let smile = NSBezierPath()
-        smile.move(to: NSPoint(x: 4.1 * k, y: 9.6 * k))
-        smile.curve(to: NSPoint(x: 9.9 * k, y: 9.6 * k), controlPoint1: NSPoint(x: 6.03 * k, y: 10.67 * k),
-                    controlPoint2: NSPoint(x: 7.97 * k, y: 10.67 * k))
+        smile.move(to: at(4.1, 9.6))
+        smile.curve(to: at(9.9, 9.6), controlPoint1: at(6.03, 10.67), controlPoint2: at(7.97, 10.67))
         smile.lineWidth = 1.35 * k
         smile.lineCapStyle = .round
         ink.setStroke()

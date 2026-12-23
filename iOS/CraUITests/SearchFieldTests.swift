@@ -2,6 +2,29 @@ import XCTest
 
 /// The search field's own controls.
 final class SearchFieldTests: BrowserTestCase {
+    // promise: #1243
+    /// With a right-to-left keyboard, the empty field's "Search..." and caret sit at its right end. Its
+    /// text area ran under the microphone and the incognito mask, so there they covered the mic: it
+    /// now stops short of the mic's glyph while the field is empty.
+    func testTheEmptyFieldsTextKeepsClearOfTheMic() {
+        launch(["-AppleLanguages", "(ar)", "-AppleLocale", "ar_SA"])
+        let field = app.textFields["search-field"]
+        let mic = app.buttons["search-voice"]
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        XCTAssertTrue(mic.waitForExistence(timeout: 5))
+        keep("empty field, Arabic")
+        let micFrame = mic.frame
+        // The mic's glyph is about 16 pt wide in the middle of its 44 pt button.
+        XCTAssertLessThanOrEqual(field.frame.maxX, micFrame.midX - 8,
+                                 "the text area \(field.frame) runs under the mic \(micFrame)")
+        XCTAssertLessThanOrEqual(field.frame.maxX, app.buttons["search-incognito"].frame.minX)
+        // Typed, the clear button takes the end, and the text area reaches it again.
+        field.typeText("abc")
+        XCTAssertTrue(app.buttons["search-clear"].waitForExistence(timeout: 5))
+        sleep(1)
+        XCTAssertGreaterThan(field.frame.maxX, micFrame.midX, "typed text gets the room back")
+    }
+
     // promise: #654
     /// The incognito glyph has the same room to the field's right end off as on: off, it sat
     /// against the rim.
@@ -20,6 +43,22 @@ final class SearchFieldTests: BrowserTestCase {
         // The glyph is drawn at the toggle's right edge in both states.
         XCTAssertEqual(off.maxX, on.maxX, accuracy: 1, "the glyph moved: off \(off), on \(on)")
         XCTAssertGreaterThanOrEqual(app.frame.maxX - off.maxX, 16 + 13, "the field ends 16 pt from the screen; the glyph 13.5 pt before that")
+    }
+
+    /// The glyph keeps its place on every frame of a switch on or off, not only once settled: the toggle widening
+    /// for its word around it took the glyph along on the way, its room to the field's end changing mid-change.
+    func testTheIncognitoGlyphHoldsStillWhileItIsSwitched() {
+        launch(["-CraTraceIncognitoToggle", "YES"])
+        let toggle = app.buttons["search-incognito"]
+        XCTAssertTrue(toggle.waitForExistence(timeout: 10))
+        waitUntilHittable(toggle)
+        let trace = app.descendants(matching: .any)["incognito-toggle-trace"]
+        toggle.tap()
+        waitForValue("On", of: toggle)
+        waitForValue("shift 0", of: trace)
+        toggle.tap()
+        waitForValue("Off", of: toggle)
+        waitForValue("shift 0", of: trace)
     }
 
     /// Off, the mask is two hollow eggs with a pupil in each; on, the eggs fill in. A point inside
@@ -125,7 +164,6 @@ final class SearchFieldTests: BrowserTestCase {
                 XCTAssertTrue(field.waitForExistence(timeout: 10))
                 XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
                 field.typeText("WWWWWWWWWW")
-                sleep(1)
                 keep("typed text, \(name)")
                 let (fill, ink) = fillAndInk(in: field.frame)
                 XCTAssertGreaterThan(abs(ink - fill), 90, "\(name): the text (\(ink)) stands out from the field (\(fill))")

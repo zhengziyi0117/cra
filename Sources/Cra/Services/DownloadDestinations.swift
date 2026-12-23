@@ -1,9 +1,9 @@
 import AppKit
-import CraCEF
+import CraEngine
 
 /// Where a download is saved (GitHub #190): the profile's Download location from Settings ▸
 /// Profiles (Arc keeps one per profile), or a save panel when that profile asks for each file.
-/// CEF pages come in through CraCEFRuntime's download destination handler, WebKit pages
+/// Chromium pages come in through CraEngineRuntime's download destination handler, WebKit pages
 /// through WebKitBrowser.
 @MainActor
 enum DownloadDestinations {
@@ -11,7 +11,7 @@ enum DownloadDestinations {
 
     static func install(store: SidebarStore) {
         self.store = store
-        CraCEFRuntime.setDownloadDestinationHandler { profilePath, name, completion in
+        CraEngineRuntime.setDownloadDestinationHandler { profilePath, name, completion in
             MainActor.assumeIsolated {
                 destination(profilePath: profilePath, suggestedName: name) { completion($0?.path) }
             }
@@ -32,7 +32,8 @@ enum DownloadDestinations {
         answers.forEach { $0(file) }
     }
 
-    static var downloadsFolder: URL { FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0] }
+    /// The user's Downloads folder, or a test run's (CRA_TEST_DOWNLOADS_DIR, scripts/scenario.sh).
+    static var downloadsFolder: URL { DownloadsFolder.current }
 
     /// The profile a Chromium profile folder belongs to; nil is Default (and off the record).
     static func profileID(profilePath: String?) -> UUID? {
@@ -53,13 +54,28 @@ enum DownloadDestinations {
         }
     }
 
-    /// The file to save as, or nil when the user cancelled the save panel.
+    /// The file to save as, or nil when the user cancelled the save panel. A name with folders, an extension's
+    /// chrome.downloads.download filename (#1982), is saved in them below the download folder, made as needed; the save
+    /// panel gets its file's name.
     static func destination(profilePath: String?, suggestedName: String, replaceExisting: Bool = false, completion: @escaping @MainActor (URL?) -> Void) {
         let id = profileID(profilePath: profilePath)
         let folder = folder(profileID: id)
         guard location(profileID: id).askWhereToSave else {
             if holdsAnswers { held.append { _ in completion(nil) }; return }
-            prepare(DownloadFileName.unique(suggestedName, in: folder) { FileManager.default.fileExists(atPath: $0) }, replacing: false, completion: completion)
+            let file = DownloadFileName.unique(relative: suggestedName, in: folder) { FileManager.default.fileExists(atPath: $0) }
+            let dir = file.deletingLastPathComponent()
+            if dir.standardizedFileURL != folder.standardizedFileURL {
+                do {
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                } catch {
+                    CraLog.note("download folders couldn't be made: \(error.localizedDescription)")
+                    prepare(DownloadFileName.unique(DownloadFileName.relativeParts(suggestedName).name, in: folder) {
+                        FileManager.default.fileExists(atPath: $0)
+                    }, replacing: false, completion: completion)
+                    return
+                }
+            }
+            prepare(file, replacing: false, completion: completion)
             return
         }
         // Chrome and Arc open the panel where the last download was saved (#1091).
@@ -79,7 +95,7 @@ enum DownloadDestinations {
         asks.append { done in
             let panel = NSSavePanel()
             panel.directoryURL = start
-            panel.nameFieldStringValue = DownloadFileName.sanitized(suggestedName)
+            panel.nameFieldStringValue = DownloadFileName.sanitized(DownloadFileName.relativeParts(suggestedName).name)
             panel.canCreateDirectories = true
             let finish: (NSApplication.ModalResponse) -> Void = { response in
                 MainActor.assumeIsolated {
@@ -88,12 +104,7 @@ enum DownloadDestinations {
                     DispatchQueue.main.async { done() }
                 }
             }
-            // On the window the download came from: a page's Chrome-style window is a child of
-            // it. Cra in the background has no key or main window: the frontmost of its own.
-            var window = NSApp.keyWindow ?? NSApp.mainWindow
-                ?? NSApp.orderedWindows.first { $0.isVisible && $0.parent == nil && $0.canBecomeMain }
-            while let parent = window?.parent { window = parent }
-            if let window, window.isVisible, window.attachedSheet == nil {
+            if let window = sheetWindow() {
                 panel.beginSheetModal(for: window, completionHandler: finish)
             } else {
                 panel.begin(completionHandler: finish)
@@ -103,11 +114,35 @@ enum DownloadDestinations {
     }
 
     /// Both engines reserve before their destination callback can start writing. WebKit also
-    /// needs the approved existing file removed; CEF handles that replacement itself.
+    /// needs the approved existing file removed; Chromium handles that replacement itself.
     static func prepare(_ destination: URL?, replacing: Bool, service: TidyDownloadsService? = nil, completion: @escaping @MainActor (URL?) -> Void) {
         guard let destination else { completion(nil); return }
         let preparation = (service ?? .shared).prepareDestination(destination.path, replacing: replacing)
         Task { @MainActor in completion(await preparation.value ? destination : nil) }
+    }
+
+    /// The window the save panel is a sheet on (SavePanelHost), or nil for a panel of its own. On the window the download
+    /// came from: a page's Chrome-style window is a child of it. Cra in the background has no key or main window, as
+    /// after a click in a Little Window, a panel that doesn't bring Cra forward: then its own front to back. A window
+    /// full screen on another Space is passed over: a sheet on it brought that Space forward over the Little Window the
+    /// download started in (#1459).
+    static func sheetWindow() -> NSWindow? {
+        var seen = Set<ObjectIdentifier>()
+        let asked: [NSWindow] = [NSApp.keyWindow, NSApp.mainWindow].compactMap { $0 }
+            // Front to back, panels too: orderedWindows leaves panels out, and a Little Window is one.
+            + NSApp.windows.filter { $0.isVisible && $0.parent == nil && $0.canBecomeMain }.sorted { $0.orderedIndex < $1.orderedIndex }
+        let windows = asked
+            .map { (w: NSWindow) -> NSWindow in
+                var root = w
+                while let parent = root.parent { root = parent }
+                return root
+            }
+            .filter { seen.insert(ObjectIdentifier($0)).inserted }
+        let candidates = windows.map {
+            SavePanelHost.Candidate(visible: $0.isVisible, onActiveSpace: $0.isOnActiveSpace, hasSheet: $0.attachedSheet != nil)
+        }
+        guard case let .sheet(on: i) = SavePanelHost.pick(candidates) else { return nil }
+        return windows[i]
     }
 
     /// Save panels one at a time: a second download asks once the first panel has closed.

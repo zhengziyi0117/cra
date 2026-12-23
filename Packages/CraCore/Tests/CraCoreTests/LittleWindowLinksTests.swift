@@ -11,7 +11,16 @@ struct LittleWindowLinksTests {
         #expect(LittleWindowLinks.loadsInWindow("file:///tmp/a.html", shiftClick: false, newTab: true))
     }
 
-    /// Arc 1.171: a Shift-click loads in the Little Arc (any address, as before).
+    /// GitHub #1335: Dropbox's Print opens its print page with window.open and prints it. Loaded in the Little
+    /// Window, it replaced Dropbox's page and nothing printed: a page its opener keeps stays a window of its own.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1335"))
+    func pageItsOpenerKeepsStaysAWindow() {
+        #expect(!LittleWindowLinks.loadsInWindow("https://www.dropbox.com/print", shiftClick: false, newTab: true, keepsOpener: true))
+        #expect(LittleWindowLinks.loadsInWindow("https://www.dropbox.com/print", shiftClick: false, newTab: true, keepsOpener: false))
+    }
+
+    /// What WindowLinkClick leaves of a Shift-click loads in the window (any address, as before); a page's own opens a new
+    /// window, as in Arc 1.178 (WindowLinkClickTests, #1771).
     @Test func shiftClickLoadsInTheWindow() {
         #expect(LittleWindowLinks.loadsInWindow("https://example.com/", shiftClick: true, newTab: false))
         #expect(LittleWindowLinks.loadsInWindow("about:blank", shiftClick: true, newTab: false))

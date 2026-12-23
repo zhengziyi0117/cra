@@ -1,12 +1,12 @@
 import AppKit
-import CraCEF
+import CraEngine
 import SwiftUI
 
 /// Arc's Profiles tab (Arc 1.172.2, GitHub #372): a line on what a profile is, the list of profiles on the left
 /// ("Your Profiles", how many Spaces use each, + − and rename under it) and the chosen profile's cards on the right:
 /// its search engine, how long tabs stay before they are archived, the app "New …" documents open in (#375), where
 /// downloads go, and "Your Data and Settings", which open Chromium's pages for that profile. Arc only deletes profiles no space uses, and never Default.
-/// Cra adds the website languages and "Rebuild from Arc…" to the right-hand cards.
+/// Cra adds the search engines added for every profile, the website languages and "Rebuild from Arc…" to the right-hand cards.
 struct ProfilesPane: View {
     let nav: SettingsNavigation
     let actions: SettingsActions
@@ -113,6 +113,8 @@ struct ProfilesPane: View {
         VStack(alignment: .leading, spacing: 0) {
             SettingsCard {
                 SettingsCardRow { Text("Search engine").font(.system(size: 13)) } trailing: { SearchEnginePicker(store: store, profileID: profileID) }
+                // Not in Arc's card: the engines added here, for every profile (CustomSearchEngine).
+                CustomSearchEngineRows(store: store, profileID: profileID)
                 SettingsCardDivider()
                 SettingsCardRow { Text("Manage search").font(.system(size: 13)) } trailing: {
                     Button("Search Settings…") { actions.openProfilePage(SearchEngines.settingsPage, profileID) }
@@ -120,7 +122,7 @@ struct ProfilesPane: View {
                 SettingsCardDivider()
                 SettingsCardRow { Text("Include search engine suggestions").font(.system(size: 13)) } trailing: {
                     Toggle("Include search engine suggestions", isOn: $store.settings.searchSuggestions)
-                        .toggleStyle(.arcSwitch).labelsHidden()
+                        .settingsSwitch().labelsHidden()
                 }
             }
             SettingsCard {
@@ -181,7 +183,7 @@ struct ProfilesPane: View {
                     .background(RoundedRectangle(cornerRadius: 5.5, style: .continuous).fill(page.color))
                 Text(page.title).font(.system(size: 13))
                 Spacer(minLength: 8)
-                Image(systemName: "arrow.right").font(.system(size: 11)).foregroundStyle(Color.settingsBlue)
+                Image(systemName: "arrow.right").font(.system(size: 11)).foregroundStyle(Color.settingsAccent)
             }
             .padding(.horizontal, SettingsMetrics.cardRowInset)
             .frame(height: 34)
@@ -274,7 +276,7 @@ struct ProfilesPane: View {
                     .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         } trailing: {
-            Toggle("Check spelling while typing", isOn: on).toggleStyle(.arcSwitch).labelsHidden()
+            Toggle("Check spelling while typing", isOn: on).settingsSwitch().labelsHidden()
                 .disabled(!hasSpace)
                 .help(hasSpace ? "" : "Set this Profile on a Space first.")
         }
@@ -284,7 +286,7 @@ struct ProfilesPane: View {
     /// page has loaded in since launch).
     private func languages(profileID: UUID?) -> [String] {
         let path = store.profilePath(profile: profileID)
-        if let json = CraCEFRuntime.preference(BrowserLanguages.pref, forProfile: path) {
+        if let json = CraEngineRuntime.preference(BrowserLanguages.pref, forProfile: path) {
             return BrowserLanguages.codes(json)
         }
         let folder = path.map { URL(fileURLWithPath: $0) } ?? AppPaths.chromiumCache.appendingPathComponent("Default")

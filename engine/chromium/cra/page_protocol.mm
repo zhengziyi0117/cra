@@ -1,5 +1,4 @@
-// page_protocol.h says what this is. The Cra.* methods are the CEF patch's (scripts/cef-patches/
-// freezing-vote.patch), moved here; the ones that need Cra's other Chromium patches answer "not yet".
+// page_protocol.h says what this is. A method it doesn't know answers "not yet on Chrome's framework".
 
 #include "cra/page_protocol.h"
 
@@ -111,7 +110,9 @@ bool FreezingAvailable(content::WebContents* contents) {
 // A tab's back and forward list across a relaunch, as Chrome's session service keeps it (GitHub #273):
 // Cra.getHistory gives the last committed entry and up to gMaxPersistNavigationCount on each side, each with
 // its page state, pickled as a session command holds them; Cra.restoreHistory puts such a list into a page
-// that hasn't navigated yet and loads entry `index`.
+// that hasn't navigated yet and loads entry `index`. That load asks the server whether the page changed, keeping the
+// entry's scroll position and form contents (GitHub #1533, patches/cra-returning-page-loads-fresh.patch), as does
+// Cra.load's of a discarded page; back and forward still take the cache.
 constexpr size_t kMaxHistoryEntrySize = std::numeric_limits<uint16_t>::max() - 1024;
 
 void GetHistory(content::WebContents* contents, base::DictValue* result) {
@@ -284,7 +285,7 @@ void AutoPictureInPicture(content::WebContents* contents,
 }
 
 // The page's media session as Chrome routes it: the actions its navigator.mediaSession handlers take, however
-// early the page set them (what CEF's MediaSessionImpl::ShouldRouteAction answered).
+// early the page set them.
 class MediaSessionWatch : public content::WebContentsUserData<MediaSessionWatch>,
                           public media_session::mojom::MediaSessionObserver {
  public:
@@ -294,6 +295,15 @@ class MediaSessionWatch : public content::WebContentsUserData<MediaSessionWatch>
   void MediaSessionInfoChanged(media_session::mojom::MediaSessionInfoPtr info) override {
     if (!info || !changed_) {
       return;
+    }
+    // The call's microphone and camera (#1054), as the page's media session says them: Chrome sends them in the
+    // same info, whichever frame's session is routed.
+    if (info->microphone_state != microphone_ || info->camera_state != camera_) {
+      microphone_ = info->microphone_state;
+      camera_ = info->camera_state;
+      if (call_) {
+        call_();
+      }
     }
     using SessionState = media_session::mojom::MediaSessionInfo::SessionState;
     NSInteger state = 0;
@@ -323,7 +333,12 @@ class MediaSessionWatch : public content::WebContentsUserData<MediaSessionWatch>
   }
   void MediaSessionMetadataChanged(const std::optional<media_session::MediaMetadata>& metadata) override {}
   void MediaSessionActionsChanged(const std::vector<media_session::mojom::MediaSessionAction>& actions) override {
-    actions_ = std::set<media_session::mojom::MediaSessionAction>(actions.begin(), actions.end());
+    std::set<media_session::mojom::MediaSessionAction> now(actions.begin(), actions.end());
+    bool call_changed = CallActions(now) != CallActions(actions_);
+    actions_ = std::move(now);
+    if (call_changed && call_) {
+      call_();
+    }
   }
   void MediaSessionImagesChanged(
       const base::flat_map<media_session::mojom::MediaSessionImageType, std::vector<media_session::MediaImage>>&
@@ -334,17 +349,29 @@ class MediaSessionWatch : public content::WebContentsUserData<MediaSessionWatch>
   const std::optional<media_session::MediaPosition>& position() const { return position_; }
   // Something plays through the session (active, or ducked under another tab's sound).
   bool Playing() const { return state_ == 1 || state_ == 2; }
+  media_session::mojom::MicrophoneState microphone() const { return microphone_; }
+  media_session::mojom::CameraState camera() const { return camera_; }
 
  private:
   friend class content::WebContentsUserData<MediaSessionWatch>;
-  MediaSessionWatch(content::WebContents* contents, MediaSessionChanged changed)
-      : content::WebContentsUserData<MediaSessionWatch>(*contents), changed_(changed) {
+  MediaSessionWatch(content::WebContents* contents, MediaSessionChanged changed, MediaSessionCallChanged call)
+      : content::WebContentsUserData<MediaSessionWatch>(*contents), changed_(changed), call_(call) {
     content::MediaSession::Get(contents)->AddObserver(receiver_.BindNewPipeAndPassRemote());
   }
 
   std::set<media_session::mojom::MediaSessionAction> actions_;
   std::optional<media_session::MediaPosition> position_;
+  // The call actions among `actions`, as one value to compare.
+  static int CallActions(const std::set<media_session::mojom::MediaSessionAction>& actions) {
+    using Action = media_session::mojom::MediaSessionAction;
+    return (actions.count(Action::kToggleMicrophone) ? 1 : 0) | (actions.count(Action::kToggleCamera) ? 2 : 0) |
+           (actions.count(Action::kHangUp) ? 4 : 0);
+  }
+
   MediaSessionChanged changed_;
+  MediaSessionCallChanged call_;
+  media_session::mojom::MicrophoneState microphone_ = media_session::mojom::MicrophoneState::kUnknown;
+  media_session::mojom::CameraState camera_ = media_session::mojom::CameraState::kUnknown;
   bool reported_ = false;
   NSInteger state_ = 0;
   bool controllable_ = false;
@@ -374,8 +401,9 @@ constexpr MediaActionName kMediaActions[] = {
     {media_session::mojom::MediaSessionAction::kNextSlide, "nextslide"},
 };
 
-// Cra.mediaSession: {"actions":[names],"pictureInPicture":bool}; with params.action, runs the page's handler for
-// it, as media keys do ({"handled":false} when the page has none).
+// Cra.mediaSession: {"actions":[names],"pictureInPicture":bool,"microphone":"on"|"off","camera":"on"|"off"} (the
+// last two only when the page said them, #1054); with params.action, runs the page's handler for it, as media keys
+// do ({"handled":false} when the page has none).
 void MediaSessionMethod(content::WebContents* contents,
                         const base::DictValue* params,
                         base::DictValue* result,
@@ -391,6 +419,12 @@ void MediaSessionMethod(content::WebContents* contents,
       }
     }
     result->Set("actions", std::move(actions));
+    if (watch && watch->microphone() != media_session::mojom::MicrophoneState::kUnknown) {
+      result->Set("microphone", watch->microphone() == media_session::mojom::MicrophoneState::kUnmuted ? "on" : "off");
+    }
+    if (watch && watch->camera() != media_session::mojom::CameraState::kUnknown) {
+      result->Set("camera", watch->camera() == media_session::mojom::CameraState::kTurnedOn ? "on" : "off");
+    }
     return;
   }
   const MediaActionName* found = nullptr;
@@ -556,7 +590,7 @@ using WebStoreDone = base::OnceCallback<void(base::DictValue result, std::string
 // Cra.installFromWebStore {"id","manifest"} (GitHub #203): installs a Chrome Web Store item in this page's profile
 // as the store's "Add to Chrome" does: WebstoreInstaller fetches the signed CRX, CrxInstaller checks the store's
 // signature, and it lands as INTERNAL and from the Web Store. No prompt: Cra asks only for extensions the person
-// chose to bring over. The CEF patch's code (freezing-vote.patch).
+// chose to bring over.
 void InstallInProfile(Profile* profile, const std::string* id, const base::DictValue* manifest, WebStoreDone done) {
   if (!id || !crx_file::id_util::IdIsValid(*id) || !manifest) {
     std::move(done).Run(base::DictValue(), "needs a valid extension id and its manifest");
@@ -706,8 +740,8 @@ void HandleCraMethod(content::WebContents* contents,
     // An extension's side panel page: like Chrome's, it has no tab (GitHub #265).
     extensions::SetViewType(contents, extensions::mojom::ViewType::kExtensionSidePanel);
   } else if (!HandleDebugMethod(contents, method, params, result, error)) {
-    // Cra.installFromWebStore and Cra.pauseMedia are asynchronous (PageSession::Send).
-    // need Cra's Chromium patches (scripts/cef-patches).
+    // Cra.installFromWebStore and Cra.pauseMedia are asynchronous (PageSession::Send). Any other method isn't one Cra
+    // answers on Chrome's framework.
     *error = "not yet on Chrome's framework: " + method;
   }
 }
@@ -734,8 +768,8 @@ bool MediaPositionNow(content::WebContents* contents, double* position, double* 
   return true;
 }
 
-void WatchMediaSession(content::WebContents* contents, MediaSessionChanged changed) {
-  MediaSessionWatch::CreateForWebContents(contents, changed);
+void WatchMediaSession(content::WebContents* contents, MediaSessionChanged changed, MediaSessionCallChanged call) {
+  MediaSessionWatch::CreateForWebContents(contents, changed, call);
 }
 
 int RestorePageHistory(content::WebContents* contents, const std::string& history, int index, std::string* error) {
@@ -941,7 +975,7 @@ void PageSession::AgentHostClosed(content::DevToolsAgentHost* host) {
   }
 }
 
-// Cra drives its own pages, as CEF's client did: Chrome's trusted-client checks are for remote clients.
+// Cra drives its own pages: Chrome's trusted-client checks are for remote clients.
 bool PageSession::IsTrusted() {
   return true;
 }

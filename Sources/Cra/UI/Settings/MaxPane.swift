@@ -4,14 +4,15 @@ import SwiftUI
 struct MaxPane: View {
     @Environment(SidebarStore.self) private var store
     private var service: TidyTabsService { TidyTabsService.shared }
+    private var notifier: PageWatchNotifier { PageWatchNotifier.shared }
     /// Max's mark in Arc's tile: Apple's, or sparkles before macOS 15.1.
-    static var glyph: String { SettingsTab.max.symbol }
+    static var glyph: String { SettingsTab.ai.symbol }
 
     var body: some View {
         @Bindable var store = store
         let cloud = ChatGPTMax.shared
         let available = service.modelAvailable
-        let features = [store.settings.tidyTabs, store.settings.tidyTabTitles, store.settings.tidyDownloads, store.settings.fiveSecondPreviews, store.settings.askOnPage, store.settings.instantLinks, store.settings.chatGPTInCommandBar]
+        let features = [store.settings.tidyTabs, store.settings.tidyTabTitles, store.settings.tidyDownloads, store.settings.tidyGroupNames, store.settings.groupEmoji, store.settings.groupAutoColor, store.settings.fiveSecondPreviews, store.settings.askOnPage, store.settings.instantLinks, store.settings.chatGPTInCommandBar, store.settings.notifyMe]
         SettingsScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 MaxBanner()
@@ -24,7 +25,22 @@ struct MaxPane: View {
                                 Image(systemName: MaxPane.glyph).font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
                                     .frame(width: 24, height: 24)
                                     .background(RoundedRectangle(cornerRadius: 5.5, style: .continuous).fill(Color(.sRGB, red: 0.22, green: 0.24, blue: 1)))
-                                Text("Enable Max").font(.system(size: 13))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Enable Max").font(.system(size: 13))
+                                    // Why the button and the switches below stay greyed, where they are pressed (#1964).
+                                    if !cloud.selected, let reason = MaxMasterSwitch.reason(service.status) {
+                                        Text(reason)
+                                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .maxReasonProbe(reason)
+                                        if service.status.canOpenSettings {
+                                            Button { service.openSystemSettings() } label: {
+                                                Text("Turn on Apple Intelligence in System Settings").font(.system(size: 11)).underline()
+                                            }
+                                            .buttonStyle(.link)
+                                        }
+                                    }
+                                }
                             }
                         } trailing: {
                             let on = MaxMasterSwitch.pressTurnsOn(features)
@@ -32,10 +48,14 @@ struct MaxPane: View {
                                 store.settings.tidyTabs = on
                                 store.settings.tidyTabTitles = on
                                 store.settings.tidyDownloads = on
+                                store.settings.tidyGroupNames = on
+                                store.settings.groupEmoji = on
+                                store.settings.groupAutoColor = on
                                 store.settings.fiveSecondPreviews = on
                                 store.settings.askOnPage = on
                                 store.settings.instantLinks = on
                                 store.settings.chatGPTInCommandBar = on
+                                store.settings.notifyMe = on
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(MaxMasterSwitch.isEmphasised(features) ? Color(.sRGB, red: 0.2, green: 0.22, blue: 0.98) : .gray)
@@ -75,8 +95,44 @@ struct MaxPane: View {
                     TidyDownloadsPicture()
                 }
                 SettingsCardDivider()
+                // Cra's own: the folder ⌘-clicked links make (Settings ▸ Links ▸ "Group links you ⌘-click") named by Max.
+                SettingsSwitchRow("Tidy Group Names",
+                                  detail: "Folders from ⌘-clicked links are named after their tabs.",
+                                  isOn: $store.settings.tidyGroupNames, enabled: available) {
+                    TidyGroupNamesPicture()
+                }
+                SettingsCardDivider()
+                // Cra's own, after Dia, beside Tidy Group Names: a group in Today on Open folders on cards gets an emoji
+                // (GroupEmoji).
+                SettingsSwitchRow("Add emoji to new tab groups",
+                                  detail: "New tab groups get an emoji from their tab titles.",
+                                  isOn: $store.settings.groupEmoji, enabled: available) {
+                    GroupEmojiPicture()
+                }
+                SettingsCardDivider()
+                // Cra's own, beside Tidy Group Names: a new group on Open folders on cards gets one of Dia's colors from its
+                // pages (GroupAutoColor).
+                SettingsSwitchRow("Add color to new tab groups",
+                                  detail: "New tab groups get a color that fits their pages.",
+                                  isOn: $store.settings.groupAutoColor, enabled: available) {
+                    GroupAutoColorPicture()
+                }
+                SettingsCardDivider()
+                // Cra's own, after Safari's: pages checked in the background for what you described.
+                SettingsSwitchRow("Notify Me",
+                                  detail: "Cra watches a page for you and tells you when it changes.",
+                                  isOn: $store.settings.notifyMe, enabled: available) {
+                    NotifyMePicture()
+                } below: {
+                    if store.settings.notifyMe, notifier.permission == .denied {
+                        Text("Notifications for Cra are turned off in System Settings, so matches will show in Cra only.")
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                SettingsCardDivider()
                 SettingsSwitchRow("5-Second Previews",
-                                  detail: "Instant summaries appear when you hover over links on certain websites (Google results, X and Hacker News). Or hold Shift while hovering to preview any link.",
+                                  detail: "Hover links on Google, X and Hacker News for a summary, or any link with Shift held.",
                                   isOn: $store.settings.fiveSecondPreviews, enabled: available) {
                     FiveSecondPreviewsPicture()
                 }
@@ -90,7 +146,10 @@ struct MaxPane: View {
                 }
                     }
                     .padding(.top, 9)
-            MaxFooter(status: cloud.selected ? nil : service.status, instantLinks: store.settings.instantLinks, chatGPT: store.settings.chatGPTInCommandBar) { service.openSystemSettings() }
+                    if store.settings.notifyMe, available {
+                        NotifyMeWatchList().padding(.top, 14)
+                    }
+            MaxFooter(status: cloud.selected ? nil : service.status, instantLinks: store.settings.instantLinks, chatGPT: store.settings.chatGPTInCommandBar)
                 .padding(.top, 14)
                 }
                 .padding(.horizontal, SettingsMetrics.paneInset)
@@ -181,18 +240,17 @@ private struct MaxProviderSettings: View {
     }
 }
 
-/// Under the card, where Arc says Max sends data to its AI partners: what runs where, or why it
-/// can't and the way to System Settings ▸ Apple Intelligence & Siri.
+/// Under the card, where Arc says Max sends data to its AI partners: what runs where. Why Max can't run, and the way to
+/// System Settings ▸ Apple Intelligence & Siri, stand under "Enable Max" instead (#1964).
 private struct MaxFooter: View {
     let status: TidyTabsService.Status?
     let instantLinks: Bool
     let chatGPT: Bool
-    let openSettings: () -> Void
 
     var body: some View {
         VStack(spacing: 3) {
-            if let status {
-                Text(status.explanation)
+            if let status, let footnote = MaxMasterSwitch.footnote(status) {
+                Text(footnote)
                     .font(.system(size: 12)).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
@@ -209,12 +267,6 @@ private struct MaxFooter: View {
                     .font(.system(size: 12)).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
-            }
-            if status?.canOpenSettings == true {
-                Button(action: openSettings) {
-                    Text("Turn on Apple Intelligence in System Settings").font(.system(size: 12)).underline()
-                }
-                .buttonStyle(.link)
             }
         }
         .frame(maxWidth: .infinity)
@@ -314,6 +366,87 @@ private struct TidyTabTitlesPicture: View {
                 Circle().fill(Color.white.opacity(i % 2 == 0 ? 0.9 : 0.6))
                     .frame(width: i % 3 == 0 ? 1.6 : 1.1, height: i % 3 == 0 ? 1.6 : 1.1)
                     .offset(x: [-33, -20, -6, 9, 22, 34, -26, 15, 30][i], y: [-12, 13, -14, 12, -13, 10, 9, -11, -6][i])
+            }
+        }
+    }
+}
+
+/// Add emoji to new tab groups' picture: a group's header on its card, with the emoji it got, on amber.
+private struct GroupEmojiPicture: View {
+    var body: some View {
+        ZStack {
+            Color(red: 0.96, green: 0.76, blue: 0.42)
+            HStack(spacing: 3) {
+                Text("✈️").font(.system(size: 7))
+                Text("Weekend in Rome").font(.system(size: 6, weight: .semibold)).foregroundStyle(Color.black.opacity(0.8))
+                    .lineLimit(1).fixedSize()
+                Image(systemName: "chevron.down").font(.system(size: 4, weight: .black)).foregroundStyle(Color.black.opacity(0.35))
+            }
+            .padding(.horizontal, 5).padding(.vertical, 3)
+            .background(RoundedRectangle(cornerRadius: 3.5, style: .continuous).fill(Color.white))
+        }
+    }
+}
+
+/// Add color to new tab groups' picture: three pages' colors, two blue and one amber, and the group's header in Dia's blue
+/// on its card, on light blue.
+private struct GroupAutoColorPicture: View {
+    private let blue = Color(.displayP3, red: 0x32 / 255, green: 0x77 / 255, blue: 0xAC / 255)
+    var body: some View {
+        ZStack {
+            Color(red: 0.72, green: 0.84, blue: 0.95)
+            HStack(spacing: 4) {
+                HStack(spacing: 1.5) {
+                    ForEach(Array([blue, Color(red: 0.89, green: 0.67, blue: 0.22), blue].enumerated()), id: \.offset) { _, c in
+                        Circle().fill(c).frame(width: 4, height: 4)
+                    }
+                }
+                Text("Lisbon Trip").font(.system(size: 6, weight: .semibold)).foregroundStyle(blue).lineLimit(1).fixedSize()
+                Image(systemName: "chevron.down").font(.system(size: 4, weight: .black)).foregroundStyle(blue)
+            }
+            .padding(.horizontal, 5).padding(.vertical, 3)
+            .background(RoundedRectangle(cornerRadius: 3.5, style: .continuous).fill(Color.white))
+        }
+    }
+}
+
+/// Notify Me's picture: a notification banner with a bell, on amber.
+private struct NotifyMePicture: View {
+    private let ink = Color(red: 0.55, green: 0.36, blue: 0.10)
+    var body: some View {
+        ZStack {
+            Color(red: 0.99, green: 0.80, blue: 0.45)
+            HStack(spacing: 4) {
+                Image(systemName: "bell.badge.fill").font(.system(size: 8)).foregroundStyle(ink)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Price dropped").font(.system(size: 5.5, weight: .semibold)).foregroundStyle(.black).lineLimit(1).fixedSize()
+                    RoundedRectangle(cornerRadius: 1).fill(Color(white: 0.8)).frame(width: 30, height: 2)
+                }
+            }
+            .padding(.horizontal, 5).padding(.vertical, 4)
+            .frame(width: 70)
+            .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(Color.white))
+        }
+    }
+}
+
+/// Tidy Group Names' picture: a folder row, "Group 1" struck through and its new name, with sparkles, on green.
+private struct TidyGroupNamesPicture: View {
+    private let ink = Color(red: 0.20, green: 0.42, blue: 0.33)
+    var body: some View {
+        ZStack {
+            Color(red: 0.70, green: 0.86, blue: 0.78)
+            HStack(spacing: 4) {
+                Image(systemName: "folder.fill").font(.system(size: 6.5)).foregroundStyle(ink)
+                Text("Group 1").font(.system(size: 5.5)).strikethrough().foregroundStyle(ink.opacity(0.55)).fixedSize()
+                Text("Lisbon Trip").font(.system(size: 6, weight: .medium)).foregroundStyle(ink).fixedSize()
+            }
+            .padding(.horizontal, 5).padding(.vertical, 3)
+            .background(Capsule().fill(Color.white))
+            ForEach(0..<7, id: \.self) { i in
+                Circle().fill(Color.white.opacity(i % 2 == 0 ? 0.9 : 0.6))
+                    .frame(width: i % 3 == 0 ? 1.6 : 1.1, height: i % 3 == 0 ? 1.6 : 1.1)
+                    .offset(x: [-32, -18, -4, 11, 25, 34, -26][i], y: [-12, 13, -14, 12, -13, 9, 9][i])
             }
         }
     }
@@ -445,4 +578,34 @@ private struct Flower: Shape {
         }
         return p
     }
+}
+
+/// Where the open Max page shows why its switches can't turn on, for `cra://debug?maxReason` (#1964): the reason sat under
+/// the card's eleven features, below the window's bottom edge, so the greyed switches looked broken.
+@MainActor
+enum MaxReasonProbe {
+    private(set) static var shown: (text: String, frame: CGRect)?
+    static func set(_ text: String, _ frame: CGRect) { shown = (text, frame) }
+    static func clear(_ text: String) { if shown?.text == text { shown = nil } }
+
+    /// "max reason <label>: in view|out of view|none, <text>", the reason's place in a page `height` points tall.
+    static func readout(_ label: String, height: CGFloat) -> String {
+        guard let shown else { return "max reason \(label): none" }
+        let place = shown.frame.minY >= 0 && shown.frame.maxY <= height ? "in view" : "out of view"
+        return "max reason \(label): \(place) at \(Int(shown.frame.minY))-\(Int(shown.frame.maxY)) of \(Int(height)), \(shown.text)"
+    }
+}
+
+private struct MaxReasonProbeModifier: ViewModifier {
+    let text: String
+    func body(content: Content) -> some View {
+        content
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { MaxReasonProbe.set(text, $0) }
+            .onDisappear { MaxReasonProbe.clear(text) }
+    }
+}
+
+extension View {
+    /// Records where this reason sits on the page for `MaxReasonProbe`.
+    func maxReasonProbe(_ text: String) -> some View { modifier(MaxReasonProbeModifier(text: text)) }
 }

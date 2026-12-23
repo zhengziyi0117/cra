@@ -6,10 +6,10 @@ import Foundation
 ///
 /// Arc draws a preset or imported theme opaque and a one-colour theme at `SpaceTheme.solidAlpha` over
 /// its grey material, which passes about half of the desktop. The glass keeps the space's colours
-/// but thinner, for every kind of theme, over a darker blur on a dark theme (a paler one on a light
-/// theme), so the desktop shows through without the grey cast. It stays glass while the window is
-/// inactive, because that's when the person asked for it to show what is behind, and goes flat only
-/// with Reduce transparency, as every macOS material does.
+/// but thinner, for every kind of theme, over a darker blur on a space set to Dark (a paler one on
+/// Light, Auto as macOS shows; isDark), so the desktop shows through without the grey cast. A window
+/// that isn't in front goes flat, as every other Cra sidebar does and as the glass does with Reduce
+/// transparency (#2132: it had stayed glass, so an inactive window looked like the active one).
 public enum SidebarGlass {
     /// The space colours' opacity over the glass: Arc's one-colour curve (SpaceTheme.solidAlpha) at
     /// 60 %, so a theme's intensity still reads as thicker or thinner glass: 0.11 to 0.44, and 0.37
@@ -26,11 +26,21 @@ public enum SidebarGlass {
     public static let darkReduced = SidebarBackdrop(source: .none, dim: 1, liftTop: 0.12, liftBottom: 0.12)
     public static let lightReduced = SidebarBackdrop(source: .none, dim: 1, liftTop: 0.9, liftBottom: 0.9)
 
+    /// Whether the glass is its dark one, with the sidebar's text light over it: the space's Light or Dark, Auto as
+    /// macOS shows and View ▸ Appearance over both, the way Arc's appearance picks its material
+    /// (SpaceTheme.usesLightMaterial). The colours stay as they are on either glass. Until GitHub #1144 the colours
+    /// picked it, so the theme editor's sun and moon changed nothing in the sidebar under the glass.
+    public static func isDark(_ theme: SpaceTheme, systemDark: Bool, forcedDark: Bool? = nil) -> Bool {
+        !theme.usesLightMaterial(systemDark: systemDark, forcedDark: forcedDark)
+    }
+
     /// What the docked sidebar's backdrop layer draws (ShellView). In full screen nothing is behind
     /// the window, so the desktop tint stands in for the capture, as in SidebarBackdrop.resolve.
-    public static func backdrop(dark isDark: Bool, fullscreen: Bool, reduceTransparency: Bool,
+    /// `active`: the window draws its active look (SidebarBackdrop.windowActive); inactive, the glass is
+    /// its Reduce transparency fill, flat, as Cra's other sidebars go flat then (#2132).
+    public static func backdrop(dark isDark: Bool, active: Bool = true, fullscreen: Bool, reduceTransparency: Bool,
                                 tintAvailable: Bool) -> SidebarBackdrop {
-        if reduceTransparency { return isDark ? darkReduced : lightReduced }
+        if reduceTransparency || !active { return isDark ? darkReduced : lightReduced }
         var b = isDark ? dark : light
         if fullscreen && tintAvailable { b.source = .desktopTint }
         return b

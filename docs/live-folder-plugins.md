@@ -1,7 +1,7 @@
 # Live folder plugins
 
-Live folders use JavaScript providers and native sidebar rows. GitHub, GitLab, Jira, Azure DevOps and
-RSS Feed ship in `resources/live-folder-plugins`; they use the same execution and presentation API as
+Live folders use JavaScript providers and native sidebar rows. GitHub, GitLab, Jira, Azure DevOps,
+RSS Feed and Documents ship in `resources/live-folder-plugins`; they use the same execution and presentation API as
 installed packages. Service-specific requests, parsing, filters, icons, labels and navigation triggers belong
 to the package. Cra owns tabs, persistence, scheduling, profile selection and permission checks.
 
@@ -67,6 +67,22 @@ New RSS folders default to a 15-minute **Fetch Interval** (`5 minutes` to `8 hou
 `Last 30 days` or `All time`). Lowering **Item Limit** or narrowing **Time Range** trims excluded items
 immediately without waiting for the 120 s retention window.
 
+## Documents
+
+Add **Live Folders → Documents** (or **New Documents Live Folder** in the command bar) and sign in to Google in
+the same Space's Profile (#1918). The folder lists the Google Docs, Sheets and Slides you opened lately, the
+newest first, at most 25. Each row shows its title and its kind, and opens in Google's editor. **Google Docs**,
+**Google Sheets** and **Google Slides** can each be switched off in the folder menu.
+
+There is no token and no Google API key: like Dia's Drive app, the plugin reads Drive's own Recent page
+(`https://drive.google.com/drive/recent`, one GET) with the Profile's session. That page carries its first 50
+files as JSON rows in a JavaScript string, `window['_DRIVE_ivd']`; the plugin reads row fields 0 (file ID),
+2 (title), 3 (MIME type), 12 (last opened by you, ms) and 114 (the editor's address, used only when it is the
+file's own `docs.google.com` address). A redirect to Google's sign-in, or a sign-in page, asks to sign in; a
+Drive page without the list is "unexpected", as when Google changes the page.
+
+Notion pages aren't listed yet. Notion's web API answers POST requests only, and `cra.session.fetch` is GET-only.
+
 ## Saved folders
 
 A folder from GitHub or GitLab keeps `liveFolder` in `sidebar.json`, with the plugin’s
@@ -130,6 +146,11 @@ Optional `defaultRefreshInterval` and `refreshIntervals` (seconds) configure a p
 submenu. Optional `groups: {title, description}` controls the group exclusion submenu. Optional `setup` has
 `key`, `title`, `message`, `placeholder`, `defaultValue`, `invalidTitle`, `invalidMessage` and optional
 `allowQuery`; the native address dialog retains Cra’s normal layout.
+Optional `signInSwitch: {title, item, note}` adds a submenu (GitHub: Arc's **Single Sign-On**) with
+the `note` and one ticked row (**Required**). Unticking it stores `settings.signInRequired = "false"`:
+Cra then ignores the snapshot's `warning` and `actions` (no key, no sign-in rows, no 30-second retries),
+and the plug-in should stop reporting them. Cra shows the submenu only while a snapshot has a warning or
+actions, or while the switch is off (#1279).
 
 `signIn()` returns `title`, `url` and `warning`. Optional `emptyText`, `failureText`, `failureURL`,
 `instanceLabel` and `detailLabel` supply the folder’s empty/error rows and instance menu labels.

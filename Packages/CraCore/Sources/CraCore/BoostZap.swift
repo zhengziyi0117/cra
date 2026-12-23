@@ -101,9 +101,13 @@ public enum BoostZap {
     /// root over the page. Cra polls `takeExpression` for what the popover zapped.
     public static let script = """
     (()=>{if(window.__craZap)return;
+    \(BoostPicker.undoPageZoom)
+    \(BoostPicker.framesUnderPointer)
     const host=document.createElement('cra-zap'),root=host.attachShadow({mode:'closed'});
     host.style.cssText='all:initial;position:fixed;inset:0;z-index:2147483647;pointer-events:none';
-    root.innerHTML=`<style>
+    // Built from elements: a page that requires Trusted Types (YouTube, Gmail, Google Meet) refuses HTML as a plain
+    // string, and the script stopped before it set anything up (#1346).
+    const css=document.createElement('style');css.textContent=`
     *{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,sans-serif;-webkit-font-smoothing:antialiased}
     .hl{position:fixed;border:1px solid \(p3(highlight, highlightBorderAlpha));border-radius:3px}
     .dim{position:fixed;inset:0;background:rgba(0,0,0,.36);display:none}
@@ -120,8 +124,13 @@ public enum BoostZap {
     button:disabled{opacity:.45}
     .foot{height:32.5px;line-height:32.5px;padding:0 13px;background:\(p3(popoverFooter));color:\(p3(footerInk));font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
     .foot b{font-weight:400;margin-right:6px}
-    </style><div class=dim></div><div class=hls></div><div class=pop><div class=row><button class=this>Zap this</button>
-    <button class=rel><i></i><span>Zap all related elements</span></button><button class=cancel>Cancel</button></div><div class=foot><b></b><span></span></div></div>`;
+    `;
+    const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text)n.textContent=text;return n};
+    const relButton=el('button','rel');relButton.append(el('i'),el('span','','\(zapRelated)'));
+    const row=el('div','row');row.append(el('button','this','\(zapThis)'),relButton,el('button','cancel','\(cancel)'));
+    const footer=el('div','foot');footer.append(el('b'),el('span'));
+    const popover=el('div','pop');popover.append(row,footer);
+    root.append(css,el('div','dim'),el('div','hls'),popover);
     // The fill multiplies the page under it (white text turns the yellow, the background a dark
     // tint); a host of its own, since a stacking context can only blend with what's below it.
     const tint=document.createElement('cra-zap-tint');
@@ -175,7 +184,7 @@ public enum BoostZap {
     const f=document.createElement('div');f.style.cssText='position:fixed;background:\(p3(highlight));border-radius:3px';tint.append(f)}
     [...hls.children].forEach((h,i)=>{const f=tint.children[i];if(i<els.length){const b=box(els[i]);show(h,b);show(f,b)}else h.style.display=f.style.display='none'})};
     let lit=0;
-    const draw=()=>{const e=held?held.el:over;if(!e||!e.isConnected){light([]);lit=0;pop.style.display='none';return}
+    const draw=()=>{unzoom(tint,host);const e=held?held.el:over;if(!e||!e.isConnected){light([]);lit=0;pop.style.display='none';return}
     const c=held&&held.cands[held.idx];const els=c&&held.idx>0?[...document.querySelectorAll(c.s)]:[e];light(els);lit=els.length;
     if(held){const b=box(e),w=Math.max(364,b.w+3),ph=91;let x=Math.min(Math.max(0,b.x-2),innerWidth-w),y=b.y+b.h+8;
     if(y+ph>innerHeight&&b.y-8-ph>=0)y=b.y-8-ph;pop.style.width=w+'px';show(pop,{x,y})}else pop.style.display='none'};
@@ -191,10 +200,10 @@ public enum BoostZap {
     root.querySelector('.this').onclick=ev=>{ev.stopPropagation();if(held)zap(held.this)};
     rel.onclick=ev=>{ev.stopPropagation();if(held)zap(held.cands[held.idx].s)};
     root.querySelector('.cancel').onclick=ev=>{ev.stopPropagation();close()};
-    const move=ev=>{if(held||dimmed||ev.target===host)return;const t=ev.target;const e=page(t)?null:t;if(e!==over){over=e;draw()}};
+    const move=ev=>{if(held||dimmed||ev.target===host)return;const t=framed(ev);const e=page(t)?null:t;if(e!==over){over=e;draw()}};
     // Only the popover takes the pointer in the (closed) shadow root: what reaches the host is its.
     const block=ev=>{if(ev.target===host)return;ev.preventDefault();ev.stopPropagation();ev.stopImmediatePropagation()};
-    const click=ev=>{if(ev.target===host)return;block(ev);const t=ev.target;if(page(t)||dimmed)return;
+    const click=ev=>{if(ev.target===host)return;block(ev);const t=framed(ev);if(page(t)||dimmed)return;
     if(held){close();return}const cs=cands(t);held={el:t,this:cs[0].s,cands:cs,idx:0};
     foot();rel.disabled=cs.length<2;draw()};
     let dimmed=false;
@@ -209,7 +218,7 @@ public enum BoostZap {
     dim(on){dimmed=!!on;dim.style.display=on?'block':'none';if(on)close()},
     stop(){for(const t of ['pointerdown','mousedown','pointerup','mouseup'])document.removeEventListener(t,block,true);
     document.removeEventListener('mousemove',move,true);document.removeEventListener('click',click,true);removeEventListener('scroll',draw,true);removeEventListener('resize',draw);
-    host.remove();tint.remove();delete window.__craZap}}})()
+    host.remove();tint.remove();framesOff.remove();delete window.__craZap}}})()
     """
 
     /// What the popover zapped since the last call, as a JSON array of selectors; "" for nothing.

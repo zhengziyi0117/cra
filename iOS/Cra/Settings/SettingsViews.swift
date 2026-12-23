@@ -18,6 +18,8 @@ final class SettingsModel: ObservableObject {
     var showIconDock: () -> Void = {}
     var showSpaces: () -> Void = {}
     var shareCra: (CGRect) -> Void = { _ in }
+    /// The screen has the iPhone Duo's status column: App Settings offers Duo Layout (#1734).
+    var offersDuoLayout = false
     var done: () -> Void = {}
     /// Something changed: the browser lays out again.
     var changed: () -> Void = {}
@@ -233,6 +235,8 @@ struct AppSettingsList: View {
     @State private var shareFrame = CGRect.zero
     @State private var editingCustom = false
     @State private var customAddress = ""
+    @State private var editingKagi = false
+    @State private var kagiLink = ""
 
     private var version: String {
         let info = Bundle.main.infoDictionary
@@ -283,6 +287,17 @@ struct AppSettingsList: View {
                          options: MobileSearchChoice.all(browseForMeAvailable: BrowseForMe.isAvailable),
                          title: { $0 == .custom && model.settings.customSearchURL != nil ? model.settings.search.label : $0.label })
                     .accessibilityIdentifier("setting-search-engine")
+                // GitHub #1284, not in Arc Search: Kagi's private session link, as the Mac's key beside the Kagi engine
+                // takes it, so Kagi searches come back signed in without taking the custom engine's place.
+                if model.settings.searchEngine == .kagi && !model.settings.searchesWithCustom {
+                    ActionRow(label: SettingLabel(title: "Kagi Session Link", symbol: "key.fill", color: .orange,
+                                                  subtitle: model.settings.kagiToken.map(KagiSessionLink.masked) ?? "Search signed in to Kagi"),
+                              chevron: false) {
+                        kagiLink = ""
+                        editingKagi = true
+                    }
+                    .accessibilityIdentifier("setting-kagi-link")
+                }
                 ValueRow(label: SettingLabel(title: "Languages", symbol: "character.bubble.fill", color: .green),
                          selection: model.binding(\.answerLanguage),
                          options: [nil] + MobileLanguages.codes.map(Optional.some),
@@ -300,10 +315,36 @@ struct AppSettingsList: View {
             }
             .settingsRow()
             Section {
+                // Reddit (u/VonkOne, 14 Dec 2026), not in Arc Search: open on the Mac's Spaces, with New Tab in each, and
+                // send the tabs left here to the Mac's Today.
+                ValueRow(label: SettingLabel(title: "Open To", symbol: "square.stack.fill", color: .teal,
+                                             subtitle: "Search, or your Mac's Spaces with New Tab in each"),
+                         selection: Binding(get: { model.settings.opensTo }, set: { choice in model.update { $0.pickOpenTo(choice) } }),
+                         options: MobileOpenTo.allCases, title: \.label)
+                    .accessibilityIdentifier("setting-open-to")
+                Toggle(isOn: model.binding(\.sendsTabsToMac)) {
+                    SettingLabel(title: "Send Tabs to Your Mac", symbol: "macbook.and.iphone", color: .indigo,
+                                 subtitle: "Tabs you leave go to Today on your Mac")
+                }
+                .accessibilityIdentifier("setting-send-tabs")
                 Toggle(isOn: model.binding(\.opensKeyboardOnLaunch)) {
                     SettingLabel(title: "Auto-Open Keyboard", symbol: "keyboard.fill", color: .yellow)
                 }
                 .accessibilityIdentifier("setting-keyboard-on-launch")
+                // Discussion #751, not in Arc Search: light-only pages drawn dark while the iPhone is dark.
+                Toggle(isOn: model.binding(\.darkWebsites)) {
+                    SettingLabel(title: "Dark Websites", symbol: "moon.fill", color: .indigo,
+                                 subtitle: "Light-only sites turn dark in Dark Mode")
+                }
+                .accessibilityIdentifier("setting-dark-websites")
+                // #1734, not in Arc Search: on the iPhone Duo, Cra's buttons in a column beside the camera (#1682), or
+                // the bar along the bottom with pages the full width. Only where the Duo's column is.
+                if model.offersDuoLayout {
+                    ValueRow(label: SettingLabel(title: "Duo Layout", symbol: "sidebar.right", color: .orange,
+                                                 subtitle: "Buttons beside the camera, or a bar at the bottom"),
+                             selection: model.binding(\.duoLayout), options: MobileDuoLayout.allCases, title: \.label)
+                        .accessibilityIdentifier("setting-duo-layout")
+                }
                 ValueRow(label: SettingLabel(title: "Archive Inactive Tabs", symbol: "archivebox.fill", color: .purple),
                          selection: model.binding(\.archiveAfter), options: MobileArchiveAfter.allCases, title: \.settingValue)
                     .accessibilityIdentifier("setting-archive-after")
@@ -380,6 +421,22 @@ struct AppSettingsList: View {
             }
         } message: {
             Text("The search page's address with %s where the search goes, such as https://search.brave.com/search?q=%s")
+        }
+        .alert("Kagi Session Link", isPresented: $editingKagi) {
+            TextField("https://kagi.com/search?token=…", text: $kagiLink)
+                .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                .accessibilityIdentifier("kagi-link-field")
+            Button("Cancel", role: .cancel) {}
+            if model.settings.kagiToken != nil {
+                Button("Remove", role: .destructive) { model.update { $0.kagiToken = nil } }
+            }
+            Button("Save") {
+                // Something that isn't Kagi's link or a token changes nothing.
+                guard let token = KagiSessionLink.token(in: kagiLink) else { return }
+                model.update { $0.kagiToken = token }
+            }
+        } message: {
+            Text("Paste the private session link from kagi.com ▸ Settings ▸ Account. Kagi searches then come back signed in.")
         }
         .navigationTitle("Settings")
         .navigationBarTitleDisplayMode(.inline)
@@ -534,7 +591,8 @@ struct BlockListsView: View {
     }
 }
 
-/// Open Source Licenses: Cra's own licence and the notices of the block list it ships.
+/// Open Source Licenses: Cra's own licence, the notices of the block list it ships and the licence of Ionicons, the
+/// font Arc's folder icons are drawn in (#1446).
 struct LicensesView: View {
     private static func text(_ name: String, _ ext: String) -> String {
         Bundle.main.url(forResource: name, withExtension: ext).flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
@@ -546,6 +604,9 @@ struct LicensesView: View {
                 Text("Cra is open source under the MIT License, © 2026 Victor Kildahl. Its code is at github.com/VictorKildahl/cra.")
                 Text(Self.text("NOTICE", "txt")).font(.system(.footnote, design: .monospaced)).foregroundStyle(.secondary)
                     .accessibilityIdentifier("licenses-notice")
+                Text("Ionicons").font(.headline)
+                Text(Self.text("Ionicons", "txt")).font(.system(.footnote, design: .monospaced)).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("licenses-ionicons")
             }
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -585,6 +646,9 @@ struct ClearDataView: View {
                 Spacer(minLength: 0)
             }
             .background(Color(.systemGroupedBackground))
+            // Green like the settings list's switches (settingsListStyle), not the text colour App Settings gives its
+            // bar: in dark mode that was white, so an on switch was a white pill and Clear white on white (#1340).
+            .tint(Color(.systemGreen))
             .navigationTitle("Clear Data")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

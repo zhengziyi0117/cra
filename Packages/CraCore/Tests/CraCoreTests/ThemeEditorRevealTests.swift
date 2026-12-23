@@ -47,6 +47,39 @@ struct ThemeEditorRevealTests {
     }
 }
 
+/// The editor stands at the height of the click that opened it, as Arc's (#1196): it was always at the window's top.
+struct ThemeEditorPlacementTests {
+    @Test
+    func theSpacesBrushCentresThePanelUntilItMeetsTheScreenEdge() {
+        func bottom(_ click: CGFloat, visible: ClosedRange<CGFloat> = 0...1117) -> CGFloat {
+            ThemeEditorPlacement.panelBottom(clickY: click, panelHeight: 534, screenTop: 1117,
+                visible: CGRect(x: 0, y: visible.lowerBound, width: 1728, height: visible.upperBound - visible.lowerBound))
+        }
+        #expect(bottom(910) == 553)  // 30 pt below the top of the display
+        #expect(bottom(744) == 476)  // click 373 pt from the top, panel at 107
+        #expect(bottom(100) == 0)
+        #expect(bottom(910, visible: 90...1084) == 550)  // menu bar
+        #expect(bottom(100, visible: 90...1084) == 90)   // Dock
+        #expect(bottom(910, visible: 570...1117) == 570)  // only 13 pt to spare
+    }
+
+    /// The card's middle at the click, kept 12 pt inside the window; from a key or a command, at the top as before.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1196"))
+    func itStandsAtTheClick() {
+        func top(_ click: CGFloat?, window: CGFloat = 800) -> CGFloat {
+            ThemeEditorPlacement.cardTop(click: click, cardHeight: 503, windowHeight: window, margin: 12)
+        }
+        #expect(top(300) == 48.5)
+        #expect(top(40) == 12)
+        #expect(top(780) == 285)  // 800 − 12 − 503: flush with the bottom
+        #expect(top(nil) == 12)
+        // A window too short for the card keeps it at the top.
+        #expect(top(300, window: 400) == 12)
+        // The reporter's Arc, a click halfway down its 1205 pt window: the card's middle there, 351 pt down.
+        #expect(top(602, window: 1205) == 350.5)
+    }
+}
+
 /// The card is see-through, the page behind it blurred under it, as Arc's (#942); it was the space's theme alone.
 struct ThemeEditorCardTests {
     @Test(.bug("https://github.com/VictorKildahl/cra/issues/942"))
@@ -58,5 +91,62 @@ struct ThemeEditorCardTests {
         // Arc's card over GitHub's dark page (15) read 41–46 below its pad: a mid-grey theme darkened as Cra's is
         // (0.42 × 132) lands there.
         #expect(abs(ThemeEditorCard.shade(theme: 0.42 * 132, backdrop: 15) - 43.5) < 2)
+    }
+}
+
+
+struct ThemeEditorDismissalTests {
+    @Test
+    func itStartsAtTheVisibleCardAndEndsTransparent() {
+        for t in [-0.1, 0] {
+            let frame = ThemeEditorDismissal.sample(at: t)
+            #expect(frame.scale == 1)
+            #expect(frame.opacity == 1)
+        }
+        for t in [ThemeEditorDismissal.duration, 1] {
+            let frame = ThemeEditorDismissal.sample(at: t)
+            #expect(frame.scale == ThemeEditorDismissal.endScale)
+            #expect(frame.opacity == 0)
+        }
+    }
+
+    @Test
+    func itFadesBeforeTheCardCanCollapseIntoAStrip() {
+        var previous = ThemeEditorDismissal.sample(at: 0)
+        var firstNearTransparent: CGFloat?
+        for step in 1...100 {
+            let frame = ThemeEditorDismissal.sample(at: ThemeEditorDismissal.duration * Double(step) / 100)
+            #expect(frame.opacity <= previous.opacity)
+            #expect(frame.scale <= previous.scale)
+            if frame.opacity <= 0.05, firstNearTransparent == nil {
+                firstNearTransparent = frame.scale
+            }
+            previous = frame
+        }
+        #expect((firstNearTransparent ?? 0) > 0.58)
+    }
+
+    /// From a Spaces page card the editor stands flush with the card's right edge, as Arc's, also past the window's
+    /// edge; but a card near the screen's right edge put the editor past the screen's, its pad and swatches out of
+    /// reach (#1984). It then stands against the card's left edge instead, so the card it colours stays in sight, and
+    /// where neither side has room it is kept on the screen.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1984"))
+    func besideACardItStaysOnTheScreen() {
+        func x(_ minX: CGFloat, _ maxX: CGFloat, screen: ClosedRange<CGFloat> = 0...1920) -> CGFloat {
+            ThemeEditorPlacement.besideCard(cardMinX: minX, cardMaxX: maxX, panelWidth: 382, side: 13.5,
+                                            screenMinX: screen.lowerBound, screenMaxX: screen.upperBound)
+        }
+        // Room on the right: flush with the card's right edge, as before (Arc's Games card at 1339 in a window ending at 1491).
+        #expect(x(1100, 1339) == 1339)
+        // Exactly room: the card's right edge on the screen's, the shadow's margin past it.
+        #expect(x(1300, 1551.5) == 1551.5)
+        // The reporter's last card (1460–1700 on a 1920 pt screen): its editor ran to 2082. Now it stands to the card's left.
+        #expect(x(1460, 1700) == 1078)
+        // On a screen to the left of the main one, the same.
+        #expect(x(-460, -220, screen: -1920...0) == -842)
+        // No room on either side (a narrow screen): kept on it, its card's right edge on the screen's.
+        #expect(x(300, 540, screen: 0...800) == 431.5)
+        // A screen narrower than the editor: its left edge stays on it.
+        #expect(x(50, 250, screen: 0...300) == -13.5)
     }
 }

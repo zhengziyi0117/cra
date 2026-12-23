@@ -71,12 +71,63 @@ public enum SpaceGradient {
         return (0..<n).map { color(stops, at: Double($0) / Double(n - 1)) }
     }
 
+    /// A theme's third colour as Arc draws it (#1581): Arc saves three colours as a two-colour gradient (`baseColors`,
+    /// on the 45° axis above) and `overlayColors` [clear, third], a second gradient laid over the whole window from the
+    /// top down. Clear at the top, it covers the base more and more toward the bottom. Fitted to offline Arc 1.177
+    /// (red → blue with a green overlay, 64 points of a 1280×1084 window): the overlay's opacity is
+    /// `overlayPeak · t^overlayCurve`, t from 0 at the top to 1 at the bottom, within 4.8/255 rms of Arc's pixels.
+    /// Until #1581 Cra spread three colours along the diagonal, so the third landed in the bottom right corner and the
+    /// second at the other two, which read as two colours swapped.
+    public static let overlayPeak = 0.92
+    public static let overlayCurve = 0.7
+
+    /// The overlay's opacity (0...1) at `t`, 0 at the top of the window and 1 at its bottom.
+    public static func overlayOpacity(at t: Double) -> Double {
+        overlayPeak * pow(max(0, min(1, t)), overlayCurve)
+    }
+
+    /// `count` overlay opacities from the top (t = 0) to the bottom (t = 1), for a gradient layer that blends linearly
+    /// between its stops; nine keep it within 1.5 % of the curve.
+    public static func overlayOpacities(count: Int) -> [Double] {
+        let n = max(2, count)
+        return (0..<n).map { overlayOpacity(at: Double($0) / Double(n - 1)) }
+    }
+
+    /// The overlay layer's own opacity at `t` over a base drawn at `baseOpacity` (a see-through theme over its
+    /// material): the overlay and the base then show in the proportion `overlayOpacity` gives them over an opaque base,
+    /// so the third colour keeps Arc's share of the tint, and the material shows a little less where it is strongest.
+    /// Over an opaque base it is `overlayOpacity` itself.
+    public static func overlayLayerOpacity(at t: Double, baseOpacity: Double) -> Double {
+        let r = overlayOpacity(at: t), a = max(0, min(1, baseOpacity))
+        let d = 1 - r + a * r
+        return d > 0 ? a * r / d : 0
+    }
+
+    /// A theme's colours as Arc lays them out: the first two blend along the axis and a third, when there is one, is
+    /// the overlay. One colour is both ends of the base.
+    public static func layers(_ colors: [String]) -> (base: [String], overlay: String?) {
+        guard colors.count > 2 else { return (colors, nil) }
+        return (Array(colors.prefix(2)), colors[2])
+    }
+
+    /// The colour at the top-down position `t` of a column whose base colour is `base`, with the overlay `overlay`
+    /// (straight alpha over it, as a layer composites).
+    public static func composite(base: RGBA, overlay: RGBA, at t: Double) -> RGBA {
+        let a = overlayOpacity(at: t) * overlay.a
+        return RGBA(r: base.r + (overlay.r - base.r) * a, g: base.g + (overlay.g - base.g) * a,
+                    b: base.b + (overlay.b - base.b) * a, a: base.a + (1 - base.a) * a)
+    }
+
     struct Oklab {
         var L, a, b: Double
         init(L: Double, a: Double, b: Double) { self.L = L; self.a = a; self.b = b }
 
         init(_ c: RGBA) {
-            func lin(_ v: Double) -> Double { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+            func lin(_ v: Double) -> Double {
+                let a = abs(v)
+                let y = a <= 0.04045 ? a / 12.92 : pow((a + 0.055) / 1.055, 2.4)
+                return v < 0 ? -y : y
+            }
             let (r, g, b) = (lin(c.r), lin(c.g), lin(c.b))
             let l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
             let m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
@@ -91,8 +142,9 @@ public enum SpaceGradient {
             let m = pow(L - 0.1055613458 * a - 0.0638541728 * b, 3)
             let s = pow(L - 0.0894841775 * a - 1.2914855480 * b, 3)
             func enc(_ v: Double) -> Double {
-                let x = max(0, min(1, v))
-                return x <= 0.0031308 ? x * 12.92 : 1.055 * pow(x, 1 / 2.4) - 0.055
+                let a = abs(v)
+                let y = a <= 0.0031308 ? a * 12.92 : 1.055 * pow(a, 1 / 2.4) - 0.055
+                return v < 0 ? -y : y
             }
             return (enc(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
                     enc(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),

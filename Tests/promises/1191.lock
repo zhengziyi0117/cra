@@ -1,0 +1,5 @@
+#1191  Packages/CraCore/Tests/CraCoreTests/TypedURLTests.swift::dottedHostsWithPortsAndQueriesReachTypedDestinations  acf13851731e
+#1191  Packages/CraCore/Tests/CraCoreTests/TypedURLTests.swift::dottedHostsWithPortsOpenOverHTTP  1e56569b3f81
+#1191  Packages/CraCore/Tests/CraCoreTests/TypedURLTests.swift::dottedHostsWithPortsReachTypedDestinations  eaaddea3d525
+#1191  iOS/CraUITests/CertificateTests.swift::testTypedHostWithPortAndQueryOpensOverHTTPS  60b09365319f
+#1191  iOS/CraUITests/CertificateTests.swift::testTypedHostWithPortOpensOverHTTPS  394c9cc5c6fe

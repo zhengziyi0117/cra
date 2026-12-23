@@ -26,9 +26,14 @@ struct ExtensionsPane: View {
                     } trailing: { EmptyView() }
                 }
             }
-            // Shared across Profiles, then each profile's own, then Cra's own copies (discussion #595's follow-up).
-            ForEach(Array(sections.enumerated()), id: \.offset) { _, section in
+            // Shared across Profiles, then each profile's own, then Cra's own copies (discussion #595's follow-up). Each
+            // title after the first has 20 pt above it, the gap that Side panels and Live folder plugins get further down
+            // the pane; the first has the pane's.
+            ForEach(Array(sections.enumerated()), id: \.offset) { index, section in
                 SettingsHeader(section.title)
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { Self.titleFrames[index] = $0 }
+                    .onDisappear { Self.titleFrames[index] = nil }
+                    .padding(.top, index == 0 ? 0 : 20)
                 SettingsCard {
                     ForEach(Array(section.rows.enumerated()), id: \.offset) { i, row in
                         if i > 0 { SettingsCardDivider() }
@@ -37,6 +42,8 @@ struct ExtensionsPane: View {
                         }
                     }
                 }
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { Self.cardFrames[index] = $0 }
+                .onDisappear { Self.cardFrames[index] = nil }
             }
             // Three buttons don't fit one row at the window's width: the ways to add one, then Chrome's page.
             VStack(alignment: .leading, spacing: 7.5) {
@@ -54,7 +61,8 @@ struct ExtensionsPane: View {
             if let error { SettingsFootnote(error).foregroundStyle(.red) }
             SettingsFootnote(store.settings.chromeEngine
                              ? (extensions.needsRestart ? "Restart Cra to apply the change." : "Extensions load when Cra starts.")
-                             : "Extensions need the Chrome engine (Advanced tab).")
+                             : "Extensions need System ▸ Environment ▸ Chrome extensions and DevTools.")
+            popups
             sidePanels
             // Live Folder plugins have no Arc tab either: they sit under the extensions.
             PluginsPane().settingsNested().padding(.top, 20)
@@ -110,7 +118,7 @@ struct ExtensionsPane: View {
                 if ExtensionStore.canShareData {
                     Toggle("Turn \(e.name) on or off in every profile it is shared with",
                            isOn: Binding(get: { extensions.shares.isOn(e.extensionID) }, set: { extensions.setSharedOn(e, $0) }))
-                        .labelsHidden().toggleStyle(.arcSwitch)
+                        .labelsHidden().settingsSwitch()
                         .help("On or off in every profile it is shared with")
                 }
                 profilesMenu(e)
@@ -128,6 +136,19 @@ struct ExtensionsPane: View {
         }
     }
 
+    /// Not in Arc, whose popups are a detached titled window (#1379, Victor's yes): off by default. After `extensionRow`
+    /// for scripts/settings-index.py, as `sidePanels` below.
+    @ViewBuilder
+    private var popups: some View {
+        @Bindable var store = store
+        SettingsHeader("Popups").padding(.top, 20)
+        SettingsFeatureCard {
+            SettingsSwitchRow("Attach popups to their icon",
+                              detail: "Popups point at their button, as in Safari and Chrome.",
+                              isOn: $store.settings.extensionPopupsAttachedToIcon) { SettingsArt.extensionPopupsAttachedToIcon }
+        }
+    }
+
     /// Not in Arc, which has no side panel; after Dia 1.59, off by default (ExtensionSidePanelLook). It sits after
     /// `extensionRow` in this file because scripts/settings-index.py files a switch under the last header above it
     /// (#1089), and the extension rows' switches belong to their own sections, not to this one.
@@ -137,7 +158,7 @@ struct ExtensionsPane: View {
         SettingsHeader("Side panels").padding(.top, 20)
         SettingsFeatureCard {
             SettingsSwitchRow("Show the side panel’s name above its page",
-                              detail: "An extension’s icon, name and close button sit on the window’s color, as in Dia, and its page fills a rounded card under them, beside your page.",
+                              detail: "The side panel’s name sits above its page, as in Dia.",
                               isOn: $store.settings.sidePanelHeaderAbove) { SettingsArt.sidePanelHeaderAbove }
         }
     }
@@ -283,5 +304,23 @@ struct ExtensionsPane: View {
         if panel.runModal() == .OK, let url = panel.url {
             do { try extensions.add(folder: url); error = nil } catch { self.error = error.localizedDescription }
         }
+    }
+}
+
+extension ExtensionsPane {
+    /// Where each group's title and card were last laid out, by the group's place in the list, in the window's points.
+    private static var titleFrames: [Int: CGRect] = [:]
+    private static var cardFrames: [Int: CGRect] = [:]
+
+    /// `cra://debug?extensionTitleGaps=<label>`: how many group titles the pane shows, and how far each title after the
+    /// first sits under the card above it, in points, top to bottom (0 when a title touches the card).
+    static func titleGapsReadout(_ label: String) -> String {
+        let shown = titleFrames.keys.sorted()
+        guard !shown.isEmpty else { return "extension title gaps \(label): not shown" }
+        let gaps = shown.dropFirst().map { index -> String in
+            guard let title = titleFrames[index], let above = cardFrames[index - 1] else { return "?" }
+            return "\(Int((title.minY - above.maxY).rounded()))"
+        }
+        return "extension title gaps \(label): titles=\(shown.count) gaps=\(gaps.isEmpty ? "none" : gaps.joined(separator: ","))"
     }
 }

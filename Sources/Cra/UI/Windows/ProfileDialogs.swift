@@ -77,11 +77,16 @@ private struct SpaceChoice: View {
                     }
                 }
                 .frame(width: 16, height: 16)
-                Text(space.title)
-                    .font(.system(size: 12))
-                    .foregroundStyle(Color(hex: "#C8CAD2"))
-                    .lineLimit(1)
-                    .frame(width: 76)
+                HStack(spacing: 3) {
+                    if let icon = SpaceMenuIcon.image(for: space, size: 10) {
+                        Image(nsImage: icon).accessibilityHidden(true)
+                    }
+                    Text(space.title)
+                }
+                .font(.system(size: 12))
+                .foregroundStyle(Color(hex: "#C8CAD2"))
+                .lineLimit(1)
+                .frame(width: 76)
             }
             .frame(width: 63)
             .contentShape(Rectangle())
@@ -101,6 +106,8 @@ struct ChangeProfileDialog: View {
     /// The Default profile's name (#666).
     var defaultName = ProfileNames.defaultName
     let others: [Space]
+    /// Sync is on, for Create a new Profile's line (#1453).
+    var syncOn = false
     let onChange: (UUID?) -> Void
     let onCreate: (String, Set<UUID>) -> Void
     let onCancel: () -> Void
@@ -108,12 +115,13 @@ struct ChangeProfileDialog: View {
     @State private var creating = false
     @State private var pill = CGRect.zero
 
-    init(space: Space, profiles: [BrowserProfile], defaultName: String = ProfileNames.defaultName, spaces: [Space], onChange: @escaping (UUID?) -> Void,
+    init(space: Space, profiles: [BrowserProfile], defaultName: String = ProfileNames.defaultName, spaces: [Space], syncOn: Bool = false, onChange: @escaping (UUID?) -> Void,
          onCreate: @escaping (String, Set<UUID>) -> Void, onCancel: @escaping () -> Void) {
         self.space = space
         self.profiles = profiles
         self.defaultName = defaultName
         self.others = spaces
+        self.syncOn = syncOn
         self.onChange = onChange
         self.onCreate = onCreate
         self.onCancel = onCancel
@@ -122,7 +130,7 @@ struct ChangeProfileDialog: View {
 
     var body: some View {
         if creating {
-            NewProfileDialog(spaces: others, ticked: [space.id], onCreate: onCreate, onCancel: onCancel)
+            NewProfileDialog(spaces: others, ticked: [space.id], syncOn: syncOn, onCreate: onCreate, onCancel: onCancel)
         } else {
             picker
         }
@@ -225,8 +233,9 @@ private struct SpaceProfileIcon: View {
         ZStack(alignment: .bottomTrailing) {
             ZStack {
                 RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color(hex: "#4049DC"))
-                if let data = space.iconImage, let image = SpaceIconImage.image(data, points: 34) {
-                    Image(nsImage: image)
+                if let data = space.iconImage, let image = SpaceIconImage.image(data, points: 34, template: space.tintsIconImage) {
+                    // A tinted picture in the symbol's white (Space.iconImageTinted).
+                    Image(nsImage: image).foregroundStyle(.white)
                 } else if let symbol = space.symbol {
                     SpaceSymbolImage(name: symbol, size: 26, weight: .medium).foregroundStyle(.white)
                 } else {

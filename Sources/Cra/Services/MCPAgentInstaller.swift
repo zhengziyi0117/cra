@@ -1,23 +1,29 @@
 import AppKit
 import Observation
 
-/// Settings ▸ Agents: adds Cra to an agent's MCP settings with one click
+/// Settings ▸ AI ▸ Agents: adds Cra to an agent's MCP settings with one click
 /// (MCPAgentSetup decides what goes in each file; this reads and writes them).
 @MainActor @Observable
 final class MCPAgentInstaller {
-    static let shared = MCPAgentInstaller()
-
     private(set) var states: [String: MCPEntryState] = [:]
+
     /// What the last click did, said under the tiles.
     private(set) var message = ""
+
     private(set) var messageIsError = false
+
     @ObservationIgnored private var icons: [String: NSImage] = [:]
+
     @ObservationIgnored private var installed: [String: Bool] = [:]
 
     /// The home folder whose agent settings Cra edits. CRA_AGENT_CONFIG_HOME points a test copy
     /// at a made-up one, so trying the tiles never touches the real agents.
     private let home: URL = ProcessInfo.processInfo.environment["CRA_AGENT_CONFIG_HOME"]
         .map { URL(fileURLWithPath: $0, isDirectory: true) } ?? FileManager.default.homeDirectoryForCurrentUser
+}
+
+extension MCPAgentInstaller {
+    static let shared = MCPAgentInstaller()
 
     /// The development build adds itself as "cra-dev", next to the installed Cra.
     var entry: MCPServerEntry {
@@ -41,7 +47,7 @@ final class MCPAgentInstaller {
 
     /// A tile's click: Cra goes into the agent's settings, and if Allow local agents to control Cra was off it turns
     /// on, so the agent finds Cra listening instead of "Connection closed" (the tiles showed only with the switch on
-    /// before Settings ▸ Agents had its own tab, 1 Dec 2026). A failed add leaves the switch as it was.
+    /// before Settings ▸ AI ▸ Agents had its own tab, 1 Dec 2026). A failed add leaves the switch as it was.
     func connect(_ agent: MCPAgentApp) {
         guard add(agent) else { return }
         let server = MCPServer.shared
@@ -63,7 +69,8 @@ final class MCPAgentInstaller {
             for file in targets(agent) {
                 try edit(file) { try MCPAgentSetup.adding(entry, to: $0, format: file.format) }
             }
-            say("Cra is added to \(agent.name). \(agent.afterAdding) Cra asks before it’s used the first time.")
+            let prompt = MCPServer.shared.approvesAgents ? "" : " Cra asks before it’s used the first time."
+            say("Cra is added to \(agent.name). \(agent.afterAdding)\(prompt)")
             added = true
         } catch let failure as Failure {
             say("Cra couldn’t change \(failure.path), so it left the file as it was. Copy the configuration and add it by hand.", error: true)
