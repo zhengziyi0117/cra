@@ -1,6 +1,8 @@
 # Cra: notes for coding agents
 
-For this fork, [AGENTS.md](AGENTS.md) takes precedence for upstream sync, CI and local validation.
+For this fork, @AGENTS.md takes precedence for upstream sync, CI, validation and the fork's own
+features (ChatGPT for Max, the command bar's Chrome rules), which win over upstream's rules below
+where the two disagree.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) says what fits (Arc parity by default, no cloud AI,
 nothing leaves the Mac) and how to send a change. [docs/development.md](docs/development.md)
