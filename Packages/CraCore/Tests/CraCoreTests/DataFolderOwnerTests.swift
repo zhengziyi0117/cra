@@ -24,6 +24,17 @@ struct DataFolderOwnerTests {
         #expect(DataFolderOwner.isFree(lockTarget: "victors-mac-book-321", host: "victors-mac-book", me: 777) { alive.contains($0) })
     }
 
+    /// Chrome's framework reports a launch it handed to the running Cra as a plain 0 (ChromeMain folds
+    /// PROCESS_NOTIFIED into a normal exit), so a link that macOS opened in a second copy of Cra showed
+    /// "Cra could not start Chromium" while the running Cra opened it in a Little Window.
+    @Test func aLaunchTheRunningCraTookQuitsQuietly() {
+        #expect(DataFolderOwner.launchWentToOwner(engineNotified: false, folderWasFree: false, anotherCraRuns: true))
+        #expect(DataFolderOwner.launchWentToOwner(engineNotified: true, folderWasFree: true, anotherCraRuns: false))
+        // Chrome on the Mac takes over a lock from another host or a dead Cra and starts, so these are real failures.
+        #expect(!DataFolderOwner.launchWentToOwner(engineNotified: false, folderWasFree: true, anotherCraRuns: true))
+        #expect(!DataFolderOwner.launchWentToOwner(engineNotified: false, folderWasFree: false, anotherCraRuns: false))
+    }
+
     @Test func anotherHostOrAnUnreadableLockCountsAsHeld() {
         #expect(!DataFolderOwner.isFree(lockTarget: "other-321", host: "mac", me: 777) { alive.contains($0) })
         #expect(!DataFolderOwner.isFree(lockTarget: "garbage", host: "mac", me: 777) { alive.contains($0) })

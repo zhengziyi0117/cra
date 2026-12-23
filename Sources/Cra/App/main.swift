@@ -142,10 +142,11 @@ MainActor.assumeIsolated {
                                            useMockKeychain: !SafeStorage.usesKeychain)
     // Chromium didn't start: another Cra is running and got our command line (just activate it), or it failed.
     @MainActor func didNotStart() -> Never {
-        if CraEngineRuntime.anotherInstanceWasNotified() {
-            NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "dk.kildahl.cra")
-                .first { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }?
-                .activate()
+        let other = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "dk.kildahl.cra")
+            .first { $0.processIdentifier != me }
+        if DataFolderOwner.launchWentToOwner(engineNotified: CraEngineRuntime.anotherInstanceWasNotified(),
+                                             folderWasFree: profileIsFree, anotherCraRuns: other != nil) {
+            other?.activate()
             exit(0)
         }
         let alert = AppDialog(title: "Cra could not start Chromium",
